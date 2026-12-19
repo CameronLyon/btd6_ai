@@ -18,6 +18,8 @@ The first time this PC connects, the server can answer 403 until you approve tha
 
 The first distributed session should be Skull Tweak, Test mode, with the hero the server publishes. Leave `distributed.hero` empty.
 
+A full map calibration is separate from a terrain sweep. The operator prepares the empty one-round challenge, the server assigns the job, and this PC scans only after **Scan prepared challenge**. That one scan grabs the game frame, registers it to the assigned map, and only then claims the job. Terrain probes use 1.5 times the published lattice spacing, then expand those samples onto the published grid. After the terrain probes, the trainer starts the round, waits 20 seconds for the track to fill, takes 10 screenshots, and then analyzes those shots. Capture stops after the tenth screenshot. The trainer does not create the challenge and does not invent the 64 slot positions. After the server publishes that layout, the next game uses 64 slots and 1934 actions. Until then the published 32-slot brain stays in force. An unknown map connects with no map id so the idle link can receive the assignment. Restart the panel after this update so it loads the new scan controls.
+
 ## Where files go
 
 Distributed data is only under `runs/_distributed/`, which git ignores because it holds the device token.
@@ -52,7 +54,7 @@ The panel shows trainer name, connection, map, mode, hero, round, lives, money, 
 
 F10 and the mouse-in-the-corner stop still end the process on their own. They do not clear a kill latch. The watchdog will not skip a round or interrupt while the session is paused or killed.
 
-Stop and Resume pause the automation. The match in the game can keep going. Skip round presses start once, only when the game is idle between rounds. Kill halts input immediately and latches. The latch survives a restart. Clear kill on this PC is the only way to drop it, and you still have to press Resume afterward.
+Stop and Resume pause the automation. The match in the game can keep going. Skip round presses start once, only when the game is idle between rounds. Kill halts input immediately and latches. The latch survives a restart. The server or Clear kill on this PC can drop it, and you still have to press Resume afterward.
 
 A remote kill cannot reach this PC while it is offline. The status line says so and shows the last heartbeat. If the server disconnects, the remote buttons are marked stale. Local F10 still works.
 

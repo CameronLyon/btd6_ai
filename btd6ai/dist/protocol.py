@@ -3,7 +3,7 @@ import hashlib
 import json
 from datetime import datetime, timezone
 
-from btd6ai.dist import CLIENT_VERSION, CONTRACT, PROTOCOL_VERSION
+from btd6ai.dist import CLIENT_VERSION, CONTRACT, PROTOCOL_VERSION, actions_for
 
 API = "/api/v1"
 
@@ -64,7 +64,7 @@ def fingerprint_body(map_id, revision, mode, hero, tower_names, slot_positions, 
         "slots": [[round(float(u), 6), round(float(v), 6)] for u, v in slot_positions],
         "obs_dim": int(CONTRACT["obs_dim"]),
         "obs_schema": "7+5T+T_target+9_threat+16*13",
-        "n_actions": int(CONTRACT["n_actions"]),
+        "n_actions": int(actions_for(len(slot_positions)) or CONTRACT["n_actions"]),
         "hidden": list(CONTRACT["hidden"]),
         "board_slots": int(CONTRACT["board_slots"]),
         "tower_feats": int(CONTRACT["tower_feats"]),
@@ -85,10 +85,11 @@ def compatibility_errors(model):
     """Reasons this brain cannot play a connected game. Empty means the shape matches the contract."""
     errors = []
     slots = int(getattr(model, "n_slots", 0) or 0)
+    expect_actions = actions_for(slots)
     if slots in CONTRACT["rejected_slot_counts"]:
-        errors.append("%d-slot reference cannot drive a %d-slot brain" % (slots, CONTRACT["slots"]))
-    if slots != CONTRACT["slots"]:
-        errors.append("expected %d slots, found %d" % (CONTRACT["slots"], slots))
+        errors.append("%d-slot reference cannot drive a published brain" % slots)
+    if expect_actions is None:
+        errors.append("expected 32 or 64 slots, found %d" % slots)
     towers = int(getattr(model, "T", 0) or 0)
     if towers != CONTRACT["towers"]:
         errors.append("expected %d tower entries including the hero, found %d" % (CONTRACT["towers"], towers))
@@ -96,8 +97,8 @@ def compatibility_errors(model):
     if obs != CONTRACT["obs_dim"]:
         errors.append("expected %d inputs, found %d" % (CONTRACT["obs_dim"], obs))
     actions = int(getattr(model, "n_actions", 0) or 0)
-    if actions != CONTRACT["n_actions"]:
-        errors.append("expected %d outputs, found %d" % (CONTRACT["n_actions"], actions))
+    if expect_actions is not None and actions != expect_actions:
+        errors.append("expected %d outputs, found %d" % (expect_actions, actions))
     board = int(getattr(model, "board_slots", 0) or 0)
     feats = int(getattr(model, "tower_feats", 0) or 0)
     if board != CONTRACT["board_slots"] or feats != CONTRACT["tower_feats"]:

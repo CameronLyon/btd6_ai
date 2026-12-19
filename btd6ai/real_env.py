@@ -9,7 +9,7 @@ import cv2
 from . import actions
 from . import prices as price_table
 from . import trackscan
-from .envbase import BaseEnv, GameStateError
+from .envbase import AutomationHeld, BaseEnv, GameStateError
 from .game_io import Game, save_debug_image
 
 log = logging.getLogger("env")
@@ -258,24 +258,9 @@ class RealEnv(BaseEnv):
             pass
 
     def _set_pursuit(self, tw):
-        """Follow Mouse, Lock in Place, Patrol, Pursuit: three Tabs from the default lands on Pursuit once that upgrade exists."""
-        n = int(self.model.towers_cfg[tw.t].get("pursuit_tabs") or 0)
-        if n <= 0:
-            return
-        g = self.game
-        g.clear_placement()
-        g.ensure_closed()
-        if not self._select_tower(tw.slot, wait=0.8):
-            log.warning("%s at slot %s: placed, but it could not be selected to set Pursuit", self.model.name(tw.t), tw.slot)
-            return
-        try:
-            with actions.doing("set pursuit"):
-                for _ in range(n):
-                    g.key("tab")
-                    g.sleep(0.2)
-            log.info("%s at slot %s: pressed Tab %d times to reach Pursuit", self.model.name(tw.t), tw.slot, n)
-        finally:
-            g.deselect()
+        """Buying Pursuit already puts the Heli on Pursuit. Leave that targeting alone."""
+        log.info("%s at slot %s: Pursuit is already set, targeting left unchanged",
+                 self.model.name(tw.t), tw.slot)
 
     def _retarget(self, t):
         """Select each tower of type t and press Tab once: that cycles its targeting (First -> Last -> Close -> Strong ...).
@@ -315,7 +300,9 @@ class RealEnv(BaseEnv):
             dbg = "debug"
             save_debug_image("pops_screen_%d.png" % self._debug_pops, g.frame(), keep_prefix="pops_", keep=4)
         try:
-            pops = g.read_pops(debug_dir=dbg)
+            tw = next((w for w in self.model.towers if w.slot == slot), None)
+            tower = self.model.name(tw.t) if tw is not None else None
+            pops = g.read_pops(debug_dir=dbg, tower=tower)
             self._check_targeting(slot)
             return pops
         finally:
@@ -533,6 +520,12 @@ class RealEnv(BaseEnv):
         the Dartling is always locked somewhere, never left following the mouse."""
         aims = self.cfg.get("slot_aim") or []
         slots = self.model.slots
+        if getattr(self, "_server_terrain", None) is not None and "dartling_spot" in self.cfg:
+            spot = self.cfg.get("dartling_spot")
+            # The published Dartling target is the same for every slot. Local track heat does not replace it.
+            if spot and spot[0] > 0 and spot[1] > 0:
+                return [int(spot[0]), int(spot[1])]
+            return [0, 0]
         heat = self._heat_obj()
         if heat is not None and heat.ready():            # the bloons' own path beats the guess from the placement scan
             p = heat.aim_for(slots[slot][0], slots[slot][1], trackscan.DARTLING_REACH)
@@ -574,6 +567,12 @@ class RealEnv(BaseEnv):
         x, y = self.model.slots[slot]
         aim = self._target_point(slot) if mortar else self._aim_point(slot)
         what = "Mortar" if mortar else "Dartling"
+        screen = self.cfg.get("screen") or {}
+        width, height = int(screen.get("w") or 0), int(screen.get("h") or 0)
+        if (not aim or aim[0] <= 0 or aim[1] <= 0
+                or (width > 0 and height > 0 and not (0 <= int(aim[0]) < width and 0 <= int(aim[1]) < height))):
+            logging.getLogger("env").warning("refusing an unvalidated %s aim at slot %s: %s", what, slot, aim)
+            return False
         try:
             g.ensure_closed()
             if not self._select_tower(slot):
@@ -665,6 +664,14 @@ class RealEnv(BaseEnv):
             return cached
         empty = ([], [])
         self._valid_pts = empty
+        # Distributed play uses the server grid already transformed onto this screen.
+        # A local maps/<slug>.json must not change where a refused placement may move.
+        server = getattr(self, "_server_terrain", None)
+        if server is not None:
+            land, water, step = server
+            self._valid_step = int(step or 20)
+            self._valid_pts = (list(land), list(water))
+            return self._valid_pts
         cfg = getattr(self, "cfg", None)
         if not cfg:
             return empty
@@ -805,6 +812,9 @@ class RealEnv(BaseEnv):
             g.sleep(self.tm["after_click"])
             self._expect_spend = expect_cost or None
             after = self._money_after(before)
+        except AutomationHeld:
+            g.cancel_placement()
+            raise
         except GameStateError:
             g.cancel_placement()   # don't leave a tower glued to the cursor
             raise

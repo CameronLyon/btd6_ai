@@ -50,10 +50,10 @@ TOWER_LIST = [
     {"name": "monkey_buccaneer", "hotkey": "c", "base_cost": 500, "water": True},
     {"name": "monkey_ace", "hotkey": "v", "base_cost": 800, "big": True},
     # buy_with: do not offer the Heli until the bank covers the place plus Quad Darts and Pursuit (Hard: 1620+865+540 = 3025).
-    # Those two are bought in the same action as the placement, then Tab is pressed pursuit_tabs times (Follow Mouse, Lock,
-    # Patrol, Pursuit). must_have is the fallback if one of those buys does not go through.
+    # Those two are bought in the same action as the placement. Buying Pursuit already selects Pursuit, so targeting is left alone.
+    # must_have is the fallback if one of those buys does not go through.
     {"name": "heli_pilot", "hotkey": "b", "base_cost": 1600, "big": True, "must_have": [[0, 2]],
-     "buy_with": [[0, 2]], "pursuit_tabs": 3, "no_target": True},
+     "buy_with": [[0, 2]], "pursuit_tabs": 0, "no_target": True},
     {"name": "super_monkey", "hotkey": "s", "base_cost": 2500, "big": True},
     {"name": "ninja_monkey", "hotkey": "d", "base_cost": 500},
     {"name": "alchemist", "hotkey": "f", "base_cost": 550},
@@ -72,7 +72,7 @@ TOWER_LIST = [
     {"name": "spike_factory", "hotkey": "j", "base_cost": 750},
     {"name": "monkey_village", "hotkey": "k", "base_cost": 1200, "no_pops": True, "no_target": True, "big": True},
     {"name": "engineer", "hotkey": "l", "base_cost": 350},
-    {"name": "bloonscrapper", "hotkey": "'", "base_cost": 850},
+    {"name": "bloonscrapper", "hotkey": "'", "base_cost": 850, "pop_dx": 60},
     {"name": "beast_handler", "hotkey": "i", "base_cost": 250, "no_target": True, "tier5_others": 3,
      "water_path": 0},      # its top path (Piranha ... Megalodon) handles aquatic beasts: the game refuses it unless water is in range
     {"name": "mortar", "hotkey": "n", "base_cost": 750, "no_target": True, "big": True},     # (its own targeting is left alone)

@@ -1175,7 +1175,7 @@ def circle_point_count(radius, step=1):
     return sum((x1 - x0) // step + 1 for _y, x0, x1 in circle_rows(0, 0, radius, step))
 
 
-def sweep_rows(game, hotkey, base, rows, on_progress=None, label="", step=1):
+def sweep_rows(game, hotkey, base, rows, on_progress=None, label="", step=1, stop_check=None):
     """Walk `rows` with one ghost attached, jumping `step` pixels along each row.
 
     Returns ({(x, y): can_place}, ok). ok is False when the ghost never showed up. A circle that
@@ -1204,6 +1204,9 @@ def sweep_rows(game, hotkey, base, rows, on_progress=None, label="", step=1):
         xs = range(x0, x1 + 1, step) if j % 2 == 0 else range(x1, x0 - 1, -step)
         for x in xs:
             done += 1
+            if stop_check and stop_check():
+                game.cancel_placement()
+                return {}, False
             if on_progress and done % 250 == 0:
                 on_progress("%s %d of %d checks." % (label, done, total))
             if in_hud(x, y) or not (FIELD[0] <= x <= FIELD[2] and FIELD[1] <= y <= FIELD[3]):

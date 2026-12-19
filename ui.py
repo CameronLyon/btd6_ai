@@ -11,7 +11,7 @@ training does not open a second one.
 
 Six tabs:
   Main         what this map's brain is doing, and the knobs (map, mode, default brain, exploration)
-  Map          a still of the map (land, water, obstacles) and a button to sweep it again
+  Map          standalone: a still of the map and a sweep. Distributed: the server map, alignment, and assigned sweeps
   Algorithm    a web of the network: darker circles and wires are the nodes firing on this decision
   Server       the shared-brain link, this PC's device id, and the remote controls
   Terminal     the trainer's own log, with errors and warnings marked
@@ -295,6 +295,7 @@ class Panel(tk.Tk):
         self._net_acts = None
         self._net_chosen = -1
         self._session = None
+        self._idle_link = None
         self._switching = False
         self._switch_stop = None
         self._switch_seen = None
@@ -327,6 +328,7 @@ class Panel(tk.Tk):
         self.default_box.bind("<<ComboboxSelected>>", lambda _e: self._show_default_meta())
         self._start_web()
         self.after(200, self._tick)
+        self.after(300, self._sync_idle_link)
 
     # ---------------------------------------------------------------- layout
     def _build(self):
@@ -376,6 +378,7 @@ class Panel(tk.Tk):
         self._build_term()
         self._build_discord()
         self._bind_dark_dropdowns()
+        self._sync_map_mode()
 
     def _build_main(self):
         head = tk.Frame(self.main, bg=BG)
@@ -568,7 +571,28 @@ class Panel(tk.Tk):
                        command=self._save_launch_mode, bg=PANEL, fg=TEXT, selectcolor="#2c3548",
                        activebackground=PANEL, activeforeground=TEXT, font=("Segoe UI", 11)).pack(anchor="w")
         tk.Label(card, text="Applies the next time Start is pressed on Main. Standalone keeps training on this PC.",
-                 bg=PANEL, fg=MUTED, font=("Segoe UI", 10), wraplength=360, justify="left").pack(anchor="w", pady=(2, 10))
+                 bg=PANEL, fg=MUTED, font=("Segoe UI", 10), wraplength=360, justify="left").pack(anchor="w", pady=(2, 8))
+        tk.Label(card, text="Join the server", bg=PANEL, fg=TEXT, font=("Segoe UI", 11, "bold")).pack(anchor="w")
+        tk.Label(card, text="This PC needs Tailscale, the server address, and its own device id and key. "
+                 "The host approves a new device. Do not copy another PC's identity.",
+                 bg=PANEL, fg=MUTED, font=("Segoe UI", 9), wraplength=360, justify="left").pack(anchor="w", pady=(2, 6))
+        self.join_url = self._join_field(card, "Server address")
+        self.join_name = self._join_field(card, "Trainer name")
+        self.join_device = self._join_field(card, "Device id")
+        self.join_key = self._join_field(card, "Trainer key", secret=True)
+        self.join_map = self._join_field(card, "Map id")
+        self.join_mode = self._join_field(card, "Mode")
+        self.join_hero = self._join_field(card, "Hero")
+        self.join_offline = tk.BooleanVar(value=True)
+        tk.Checkbutton(card, text="Keep playing from the last verified cache if the link drops",
+                       variable=self.join_offline, bg=PANEL, fg=TEXT, selectcolor="#2c3548",
+                       activebackground=PANEL, activeforeground=TEXT, font=("Segoe UI", 9),
+                       wraplength=340, justify="left").pack(anchor="w", pady=(4, 4))
+        self._button(card, "Save connection", self._save_join).pack(anchor="w", pady=(2, 8))
+        self.join_note = tk.Label(card, text="The saved key stays hidden. Leave the key box empty to keep it.",
+                                  bg=PANEL, fg=MUTED, font=("Segoe UI", 9), wraplength=360, justify="left")
+        self.join_note.pack(anchor="w", pady=(0, 8))
+        self._load_join_fields()
         row = tk.Frame(card, bg=PANEL)
         row.pack(anchor="w", pady=4)
         self.remote_run = self._button(row, "Stop", self._dist_stop_resume)
@@ -596,6 +620,131 @@ class Panel(tk.Tk):
             card, text="A remote kill cannot reach this PC while it is offline.",
             bg=PANEL, fg=MUTED, font=("Segoe UI", 10), wraplength=360, justify="left")
         self.server_limit.pack(anchor="w", pady=(16, 0))
+
+    def _join_field(self, parent, label, secret=False):
+        tk.Label(parent, text=label, bg=PANEL, fg=MUTED, font=("Segoe UI", 9)).pack(anchor="w")
+        box = tk.Entry(parent, bg=BG, fg=TEXT, insertbackground=TEXT, relief="flat",
+                       font=("Segoe UI", 11), show="*" if secret else "")
+        box.pack(fill="x", pady=(0, 4))
+        return box
+
+    def _distributed_cfg(self):
+        try:
+            with open(os.path.join(ROOT, "config.json"), encoding="utf-8") as fh:
+                cfg = json.load(fh)
+        except (OSError, ValueError):
+            cfg = {}
+        dist = cfg.get("distributed") if isinstance(cfg, dict) else {}
+        return dist if isinstance(dist, dict) else {}
+
+    def _load_join_fields(self):
+        dist = self._distributed_cfg()
+        who = self._server_identity()
+        values = {
+            self.join_url: self._server_url(),
+            self.join_name: "" if who["display_name"] == "—" else who["display_name"],
+            self.join_device: "" if who["device_id"] == "—" else who["device_id"],
+            self.join_map: str(dist.get("map_id") or "skull_tweak"),
+            self.join_mode: str(dist.get("mode") or "test"),
+            self.join_hero: str(dist.get("hero") or ""),
+        }
+        if not values[self.join_name]:
+            values[self.join_name] = str(dist.get("display_name") or "")
+        for box, text in values.items():
+            box.delete(0, "end")
+            box.insert(0, text)
+        self.join_key.delete(0, "end")
+        self.join_offline.set(bool(dist.get("allow_offline_cache", True)))
+
+    def _write_json(self, path, data):
+        folder = os.path.dirname(path)
+        if folder:
+            os.makedirs(folder, exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, indent=2)
+            fh.write("\n")
+        os.replace(tmp, path)
+
+    def _save_join(self):
+        """Write the join fields into config.json and identity.json. The key is never shown."""
+        if self.running():
+            self.join_note.configure(text="Stop training before changing the server connection.", fg=WARN)
+            return
+        url = self.join_url.get().strip().rstrip("/")
+        if url.endswith("/api/v1"):
+            url = url[:-len("/api/v1")].rstrip("/")
+        if not (url.startswith("http://") or url.startswith("https://")):
+            self.join_note.configure(text="Server address must start with http:// or https://.", fg=WARN)
+            return
+        name = self.join_name.get().strip()
+        device = self.join_device.get().strip()
+        key = self.join_key.get().strip()
+        map_id = self.join_map.get().strip() or "skull_tweak"
+        mode = self.join_mode.get().strip() or "test"
+        hero = self.join_hero.get().strip()
+        if not name:
+            self.join_note.configure(text="Trainer name is required.", fg=WARN)
+            return
+        if device and any(ch in device for ch in "\\/ "):
+            self.join_note.configure(text="Device id cannot contain spaces or slashes.", fg=WARN)
+            return
+        cfg_path = os.path.join(ROOT, "config.json")
+        try:
+            with open(cfg_path, encoding="utf-8") as fh:
+                cfg = json.load(fh)
+        except (OSError, ValueError):
+            cfg = {}
+        if not isinstance(cfg, dict):
+            cfg = {}
+        dist = cfg.get("distributed") if isinstance(cfg.get("distributed"), dict) else {}
+        dist.update({
+            "base_url": url,
+            "map_id": map_id,
+            "mode": mode,
+            "hero": hero,
+            "display_name": name,
+            "allow_offline_cache": bool(self.join_offline.get()),
+        })
+        cfg["distributed"] = dist
+        ident_path = os.path.join(self.runs, "_distributed", "identity.json")
+        try:
+            with open(ident_path, encoding="utf-8") as fh:
+                ident = json.load(fh)
+        except (OSError, ValueError):
+            ident = {}
+        if not isinstance(ident, dict):
+            ident = {}
+        old_device = str(ident.get("device_id") or "")
+        if device and old_device and device != old_device:
+            if not messagebox.askyesno(
+                    "Device id",
+                    "This PC already has a device id. Changing it makes the server treat this as a new trainer.\n\nSave the new device id?"):
+                return
+        if not device:
+            device = old_device
+        if not device:
+            import uuid
+            device = str(uuid.uuid4())
+        if key:
+            ident["trainer_token"] = key
+        elif not ident.get("trainer_token"):
+            import uuid
+            ident["trainer_token"] = uuid.uuid4().hex + uuid.uuid4().hex
+        ident["device_id"] = device
+        ident["display_name"] = name
+        try:
+            self._write_json(cfg_path, cfg)
+            self._write_json(ident_path, ident)
+        except OSError as exc:
+            self.join_note.configure(text="Could not save the connection (%s)." % exc, fg=BAD)
+            return
+        self.join_key.delete(0, "end")
+        self._load_join_fields()
+        self._stop_idle_link()
+        self._sync_idle_link()
+        self.join_note.configure(text="Saved. The panel will use this address and identity.", fg=GOOD)
+        self.server_check.configure(text="Connection settings saved.", fg=GOOD)
 
     def _server_url(self):
         try:
@@ -669,6 +818,8 @@ class Panel(tk.Tk):
         with open(tmp, "w", encoding="utf-8") as fh:
             json.dump({"distributed": bool(self.dist_on.get())}, fh)
         os.replace(tmp, path)
+        self._sync_map_mode()
+        self._sync_idle_link()
 
     def _dist_queue(self, payload):
         folder = os.path.join(self.runs, "_ui", "dist_inbox")
@@ -807,7 +958,10 @@ class Panel(tk.Tk):
 
     def _build_map(self):
         from btd6ai.slotscan import default_spacing
-        card = tk.Frame(self.maptab, bg=PANEL)
+        self.standalone_map = tk.Frame(self.maptab, bg=BG)
+        self.server_map = tk.Frame(self.maptab, bg=BG)
+        self._build_server_map()
+        card = tk.Frame(self.standalone_map, bg=PANEL)
         card.pack(fill="x", padx=12, pady=(10, 4))
         tk.Label(card, text="Sweep the map", bg=PANEL, fg=TEXT, font=("Segoe UI", 12, "bold")).pack(
             anchor="w", padx=10, pady=(8, 2))
@@ -857,6 +1011,177 @@ class Panel(tk.Tk):
         self.zone_pic = tk.Label(self.maptab, bg=BG)
         self.zone_pic.pack(fill="both", expand=True, padx=12, pady=(4, 8))
         self.zone_pic.bind("<Button-1>", self._on_zone_click)
+        self._sync_map_mode()
+
+    def _build_server_map(self):
+        card = tk.Frame(self.server_map, bg=PANEL)
+        card.pack(fill="x", padx=12, pady=(10, 4))
+        tk.Label(card, text="Server map", bg=PANEL, fg=TEXT, font=("Segoe UI", 12, "bold")).pack(
+            anchor="w", padx=10, pady=(8, 2))
+        tk.Label(card, text="The server owns the slot layout and the published terrain. "
+                 "Prepare the empty one-round challenge, then press Scan prepared challenge. "
+                 "That one scan aligns this screen, measures the map, and waits for the host to publish it.",
+                 bg=PANEL, fg=MUTED, font=("Segoe UI", 8), wraplength=960, justify="left").pack(
+            anchor="w", padx=10)
+        self.server_map_status = tk.Label(card, text="Waiting for the server map.", bg=PANEL, fg=TEXT,
+                                          font=("Segoe UI", 10), wraplength=960, justify="left", anchor="w")
+        self.server_map_status.pack(anchor="w", padx=10, pady=(8, 4))
+        row = tk.Frame(card, bg=PANEL)
+        row.pack(anchor="w", padx=10, pady=(0, 8))
+        self.challenge_btn = self._button(row, "Scan prepared challenge", self._scan_challenge)
+        self.challenge_btn.pack(side="left", padx=(0, 8))
+        self.cancel_scan_btn = self._button(row, "Cancel scan", self._cancel_scan)
+        self.cancel_scan_btn.pack(side="left")
+        self.server_map_note = tk.Label(card, text="Open the prepared empty challenge, then scan. "
+                                        "The scan aligns this screen before it claims the job.",
+                                        bg=PANEL, fg=MUTED, font=("Segoe UI", 8), wraplength=960, justify="left")
+        self.server_map_note.pack(anchor="w", padx=10, pady=(0, 8))
+
+    def _sync_map_mode(self):
+        if not hasattr(self, "standalone_map"):
+            return
+        distributed = bool(self.dist_on.get()) if hasattr(self, "dist_on") else self._launch_distributed()
+        self.standalone_map.pack_forget()
+        self.server_map.pack_forget()
+        if distributed:
+            self.server_map.pack(fill="x", before=self.zone_pic)
+        else:
+            self.standalone_map.pack(fill="x", before=self.zone_pic)
+        self._zone_mtime = None
+
+    def _scan_challenge(self):
+        if not self._scan_allowed():
+            self.server_map_note.configure(text="Scan is available only while this PC is idle and a calibration is assigned.", fg=WARN)
+            return
+        if not messagebox.askyesno(
+                "Prepared challenge",
+                "Prepare the correct empty one-round challenge first: the assigned map, high cash and lives, "
+                "slow speed, and a dense Purple or Blue wave. This PC will not create or change that challenge. "
+                "Start the scan only if that challenge is already open and this PC is idle."):
+            return
+        self._dist_queue({"op": "calibration_scan", "source": "local"})
+        self.server_map_note.configure(
+            text="Calibration requested. Leave the prepared empty challenge on screen.", fg=ACCENT)
+
+    def _cancel_scan(self):
+        self._dist_queue({"op": "calibration_cancel", "source": "local"})
+        self.server_map_note.configure(text="Cancel requested. The scan stops without changing the published map.", fg=WARN)
+
+    def _dist_status(self):
+        path = os.path.join(self.runs, "_ui", "dist_status.json")
+        try:
+            with open(path, encoding="utf-8") as fh:
+                data = json.load(fh)
+        except (OSError, ValueError):
+            data = {}
+        return data if isinstance(data, dict) else {}
+
+    def _scan_busy(self, data=None):
+        data = self._dist_status() if data is None else data
+        cal = data.get("calibration_job") if isinstance(data.get("calibration_job"), dict) else {}
+        phase = str(data.get("calibration_phase") or "")
+        return (str(cal.get("status") or "") in ("scanning", "submitting", "submitted")
+                or phase in ("Aligning", "Terrain land", "Terrain water", "Large clearance",
+                             "Track filling", "Track capture", "Validating", "Uploading",
+                             "Awaiting approval"))
+
+    def _scan_allowed(self, data=None):
+        data = self._dist_status() if data is None else data
+        cal = data.get("calibration_job") if isinstance(data.get("calibration_job"), dict) else {}
+        if self.running() or self._scan_busy(data):
+            return False
+        if data.get("kill_latched") or data.get("paused"):
+            return False
+        if not data.get("connected"):
+            return False
+        return str(cal.get("status") or "") in ("assigned", "scanning") and bool(cal.get("id"))
+
+    def _read_server_map(self):
+        data = self._dist_status()
+        cal = data.get("calibration_job") if isinstance(data.get("calibration_job"), dict) else {}
+        rms = data.get("alignment_rms")
+        lines = [
+            "link %s    map %s    slots %s" % (
+                data.get("connection_label") or data.get("connection") or "down",
+                data.get("map_id") or "—", data.get("slot_count") or "—"),
+            "layout revision %s    terrain revision %s" % (
+                data.get("map_revision") if data.get("map_revision") is not None else "—",
+                data.get("sweep_revision") if data.get("sweep_revision") is not None else "—"),
+            "alignment %s    RMS %s    disabled slots %s" % (
+                data.get("alignment_status") or "waiting",
+                "—" if rms is None else rms,
+                data.get("disabled_slots") if data.get("disabled_slots") is not None else "—"),
+            "last geometry sync %s" % (data.get("last_sync") or "never"),
+        ]
+        if cal:
+            lines.append("calibration %s" % (cal.get("status") or "assigned"))
+            phase = data.get("calibration_phase") or ""
+            detail = data.get("calibration_detail") or cal.get("message") or cal.get("reason") or cal.get("decision") or ""
+            if phase:
+                lines.append("phase %s" % phase)
+            if detail:
+                lines.append(str(detail))
+            if cal.get("map_id"):
+                lines.append("assigned calibration map %s" % cal.get("map_id"))
+            if str(cal.get("status") or "") == "submitted":
+                lines.append("The server is reviewing this proposal.")
+            elif str(cal.get("status") or "") in ("assigned", "scanning"):
+                lines.append("Prepare the empty challenge, then press Scan prepared challenge.")
+        else:
+            lines.append("no full calibration assigned")
+        if data.get("last_error"):
+            lines.append(str(data.get("last_error")))
+        if data.get("block_reason"):
+            lines.append(str(data.get("block_reason")))
+        text = "\n".join(lines)
+        if text != getattr(self, "_server_map_shown", None):
+            self._server_map_shown = text
+            self.server_map_status.configure(text=text)
+        allowed = self._scan_allowed(data)
+        busy = self._scan_busy(data)
+        if hasattr(self, "challenge_btn"):
+            self.challenge_btn.configure(state="normal" if allowed else "disabled")
+        if hasattr(self, "cancel_scan_btn"):
+            self.cancel_scan_btn.configure(state="normal" if busy or allowed else "disabled")
+        self._show_server_reference(data.get("map_id") or "")
+
+    def _show_server_reference(self, map_id):
+        if not map_id:
+            return
+        path = os.path.join(self.runs, "_distributed", "maps", str(map_id), "geometry", "reference.jpg")
+        if not os.path.isfile(path):
+            if self._zone_photo is None:
+                self.zone_pic.configure(image="", text="No server reference yet. Connect, then calibrate on the empty map.")
+            return
+        try:
+            stamp = os.path.getmtime(path)
+        except OSError:
+            return
+        avail_w = self.maptab.winfo_width() - 28
+        avail_h = self.maptab.winfo_height() - self.zone_pic.winfo_y() - 16
+        if avail_w < 120 or avail_h < 120:
+            return
+        fit = (avail_w, avail_h)
+        if stamp == self._zone_mtime and fit == getattr(self, "_zone_fit", None) and self._zone_photo is not None:
+            return
+        try:
+            from PIL import Image, ImageTk
+            image = Image.open(path)
+            image.thumbnail((avail_w, avail_h))
+            photo = ImageTk.PhotoImage(image)
+        except Exception:
+            try:
+                photo = tk.PhotoImage(file=path)
+                factor = max(1, (photo.width() + avail_w - 1) // avail_w, (photo.height() + avail_h - 1) // avail_h)
+                if factor > 1:
+                    photo = photo.subsample(factor, factor)
+            except tk.TclError as exc:
+                self.zone_pic.configure(image="", text="Could not show the server reference (%s)." % exc)
+                return
+        self._zone_photo = photo
+        self._zone_mtime = stamp
+        self._zone_fit = fit
+        self.zone_pic.configure(image=self._zone_photo, text="")
 
     def _build_algo(self):
         bar = tk.Frame(self.algo, bg=BG)
@@ -1038,6 +1363,8 @@ class Panel(tk.Tk):
             self._read_remote()
             self._read_live()
             self._read_dist()
+            self._sync_idle_link()
+            self._show_activity()
             self._read_note()
             self._show_actions()
             self._read_log()
@@ -1045,8 +1372,12 @@ class Panel(tk.Tk):
             if self.nb.select() == str(self.algo):
                 self._paint_net()
             if self.nb.select() == str(self.maptab):
-                self._show_zone_still()
-                self._read_sweep()
+                self._sync_map_mode()
+                if hasattr(self, "dist_on") and self.dist_on.get():
+                    self._read_server_map()
+                else:
+                    self._show_zone_still()
+                    self._read_sweep()
         except Exception as exc:
             self.conn.configure(text="panel error: %s" % exc, fg=BAD)
         self.after(500, self._tick)
@@ -1137,7 +1468,10 @@ class Panel(tk.Tk):
         self.pause_btn.configure(text="Resume" if paused else "Pause")
         owned = self._worker_alive()
         external = (not owned) and state in ("running", "live", "paused")
-        if owned or external:
+        scanning = False
+        if hasattr(self, "dist_on") and self.dist_on.get():
+            scanning = self._scan_busy()
+        if owned or external or scanning:
             self.start_btn.configure(state="disabled")
         else:
             self.start_btn.configure(state="normal")
@@ -1639,9 +1973,88 @@ class Panel(tk.Tk):
         self._log_pos = 0
         self._append_log("— training started —\n", "muted")
 
+    def _sync_idle_link(self):
+        """Hold the server session while the panel is open and training is not running."""
+        want = bool(getattr(self, "dist_on", None) and self.dist_on.get()) and not self.running()
+        link = getattr(self, "_idle_link", None)
+        alive = link is not None and link.thread is not None and link.thread.is_alive()
+        if want and not alive:
+            from btd6ai.dist.link import IdleLink
+            self._idle_link = IdleLink(self.runs, os.path.join(ROOT, "config.json"))
+            self._idle_link.start()
+        elif not want and link is not None:
+            self._stop_idle_link()
+
+    def _stop_idle_link(self):
+        link = getattr(self, "_idle_link", None)
+        self._idle_link = None
+        if link is not None:
+            link.stop_link()
+
+    def _kill_latched(self):
+        path = os.path.join(self.runs, "_distributed", "kill.latch")
+        return os.path.isfile(path)
+
+    def _idle_map_note(self):
+        data = livefeed._read_json(livefeed.switch_path(self.runs))
+        if isinstance(data, dict) and data.get("message"):
+            return str(data.get("message"))
+        return "Switching stops training. A different map is swept for tower spots."
+
+    def _show_activity(self):
+        """Keep the map line under the selectors showing what the trainer is doing."""
+        if not hasattr(self, "switch_note"):
+            return
+        text = ""
+        color = ACCENT
+        if self._kill_latched():
+            text = ("Kill switch is latched. Clear it from the server or this PC, then press Resume. "
+                    "No tower will be placed until then.")
+            color = BAD
+        elif hasattr(self, "dist_on") and self.dist_on.get():
+            path = os.path.join(self.runs, "_ui", "dist_status.json")
+            try:
+                with open(path, encoding="utf-8") as fh:
+                    data = json.load(fh)
+            except (OSError, ValueError):
+                data = {}
+            if isinstance(data, dict) and data.get("activity") and (self.running() or data.get("connected") or data.get("connection") not in (None, "", "stopped")):
+                text = str(data.get("activity"))
+                if data.get("kill_latched") or data.get("paused") or not data.get("connected"):
+                    color = WARN
+                else:
+                    color = GOOD
+            elif self.live.get("phase"):
+                text = str(self.live.get("label") or "") + "  " + str(self.live.get("phase"))
+        elif self.running() and self.live.get("phase"):
+            text = "%s  %s" % (self.live.get("label") or self.live.get("run") or "Training", self.live.get("phase"))
+            color = GOOD
+        if not text:
+            if getattr(self, "_activity_shown", False):
+                self.switch_note.configure(text=self._idle_map_note(), fg=ACCENT)
+                self._activity_shown = False
+            return
+        if text == getattr(self, "_activity_text", None) and color == getattr(self, "_activity_color", None):
+            return
+        self._activity_text = text
+        self._activity_color = color
+        self._activity_shown = True
+        self.switch_note.configure(text=text, fg=color)
+
     def _start(self):
         if self._switching:
             self.conn.configure(text="still switching maps", fg=WARN)
+            return
+        if hasattr(self, "dist_on") and self.dist_on.get() and self._scan_busy():
+            self.conn.configure(text="finish or cancel the calibration before starting a game", fg=WARN)
+            return
+        self._stop_idle_link()
+        if hasattr(self, "dist_on") and self.dist_on.get() and self._kill_latched():
+            self._sync_idle_link()
+            text = ("Kill switch is latched. Clear it from the server or this PC, then press Resume. "
+                    "No tower will be placed until then.")
+            self.switch_note.configure(text=text, fg=BAD)
+            self.conn.configure(text="kill latched", fg=BAD)
             return
         if self._worker_alive():
             return
@@ -1856,6 +2269,7 @@ class Panel(tk.Tk):
             if not livefeed.live_is_current(self.live, livefeed.status_floor(self.runs)):
                 self._clear_boards()
                 self.map_label.configure(text=data["label"])
+        self._activity_shown = False
 
     def _spin_int(self, box, lo, hi, fallback):
         try:
@@ -1985,6 +2399,8 @@ class Panel(tk.Tk):
         return int(x), int(y)
 
     def _on_zone_click(self, event):
+        if hasattr(self, "dist_on") and self.dist_on.get():
+            return
         if not self._detail_arm:
             return
         point = self._zone_click_point(event)
@@ -2129,6 +2545,7 @@ class Panel(tk.Tk):
         if self._sweeping and self._sweep_stop is not None:
             self._sweep_stop.set()
         self._discord_off()
+        self._stop_idle_link()
         if self._worker_alive():
             self._stop()
             self._close_when_stopped(0.0)
@@ -2138,6 +2555,7 @@ class Panel(tk.Tk):
     def _close_when_stopped(self, waited):
         if not self._worker_alive() or waited >= 8:
             self._discord_off()
+            self._stop_idle_link()
             self.destroy()
             return
         self.after(200, lambda: self._close_when_stopped(waited + 0.2))

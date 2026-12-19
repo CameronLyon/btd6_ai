@@ -1,4 +1,4 @@
-"""The five remote actions. A kill latch stays until someone at this PC clears it."""
+"""Remote actions. A kill latch stays until clear_kill or a local clear, then Resume."""
 import json
 import os
 
@@ -6,7 +6,7 @@ from btd6ai.dist.paths import latch_path
 from btd6ai.dist.protocol import parse_time, utc_now
 
 
-ACTIONS = ("stop", "resume", "skip_round", "kill", "sync", "exploration")
+ACTIONS = ("stop", "resume", "skip_round", "kill", "clear_kill", "sync", "exploration")
 
 
 def load_latch(runs):
@@ -37,7 +37,7 @@ def write_latch(runs, source):
 
 
 def clear_latch(runs):
-    """Local operator only. Remote resume must not call this."""
+    """Drop the latch. Resume, stop, and sync must not call this."""
     path = latch_path(runs)
     try:
         os.remove(path)

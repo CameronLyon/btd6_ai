@@ -43,6 +43,8 @@
   "device_id": "d",
   "map_id": "skull_tweak",
   "map_revision": 1,
+  "sweep_revision": null,
+  "alignment_verified": null,
   "fingerprint": "f",
   "mode": "test",
   "hero": "silas",

@@ -186,14 +186,21 @@ def apply_server_hero(cfg, hero_id):
 
 
 def _slot_positions(geometry, n_slots):
-    rows = list((geometry or {}).get("slots") or [])
+    spec = (geometry or {}).get("spec") if isinstance(geometry, dict) else {}
+    rows = list((spec or {}).get("slots") or []) if isinstance(spec, dict) else []
+    if not rows:
+        rows = list((geometry or {}).get("slots") or [])
     by_index = {}
     for row in rows:
-        if isinstance(row, dict) and row.get("i") is not None:
-            try:
-                by_index[int(row["i"])] = (float(row.get("u") or 0.0), float(row.get("v") or 0.0))
-            except (TypeError, ValueError):
-                continue
+        if not isinstance(row, dict):
+            continue
+        index = row.get("id") if row.get("id") is not None else row.get("i")
+        if index is None:
+            continue
+        try:
+            by_index[int(index)] = (float(row.get("u") or 0.0), float(row.get("v") or 0.0))
+        except (TypeError, ValueError):
+            continue
     if len(by_index) == n_slots and all(i in by_index for i in range(n_slots)):
         return [by_index[i] for i in range(n_slots)]
     # No geometry yet: the hash still depends on the slot count and the index order.
@@ -201,15 +208,36 @@ def _slot_positions(geometry, n_slots):
     return [(i / denom, 0.0) for i in range(n_slots)]
 
 
-def _local_field(cfg, geometry):
+def _warp_canonical(frame, matrix, width, height):
+    """Local screenshot to the published reference frame. Alignment is not a stretch of the full desktop."""
+    import cv2
+    import numpy as np
+    if frame is None:
+        raise RuntimeError("calibration frame is missing")
+    transform = np.asarray(matrix, dtype=float)
+    inverse = np.linalg.inv(transform)
+    return cv2.warpAffine(frame, inverse[:2].astype(np.float32), (int(width), int(height)))
+
+
+def _local_field(cfg, geometry, matrix=None):
     screen = cfg.get("screen") or {}
     width = int(screen.get("w") or 1920)
     height = int(screen.get("h") or 1080)
+    if matrix is not None:
+        from btd6ai.dist.layout import apply_matrix, field_array
+        corners = field_array(geometry)
+        if corners:
+            left, top = apply_matrix(matrix, [(corners[0], corners[1])])[0]
+            right, bottom = apply_matrix(matrix, [(corners[2], corners[3])])[0]
+            return {"left": left, "top": top, "width": max(1, right - left), "height": max(1, bottom - top)}
     if not geometry or not geometry.get("field"):
+        return {"left": 0, "top": 0, "width": width, "height": height}
+    field = geometry.get("field")
+    if not isinstance(field, dict):
         return {"left": 0, "top": 0, "width": width, "height": height}
     ref = geometry.get("reference_screen") or {}
     base = (int(ref.get("w") or width), int(ref.get("h") or height))
-    return field_for_screen((width, height), geometry["field"], base)
+    return field_for_screen((width, height), field, base)
 
 
 class DistSession:
@@ -254,6 +282,31 @@ class DistSession:
         self.archive_note = ""
         self.legacy_receipts = []
         self.legacy_problems = []
+        self.sweep_revision = 0
+        self.alignment_status = "waiting"
+        self.alignment_rms = None
+        self.align_M = None
+        self.runtime_slots = []
+        self.disabled_slots = []
+        self.reference_ok = False
+        self.sweep_job = {}
+        self.sweep_cancel = False
+        self.scan_fn = None
+        self.play_enabled = True
+        self.discover = False
+        self.profile_ready = True
+        self.calibration_job = {}
+        self.calibration_phase = ""
+        self.calibration_detail = ""
+        self.calibration_cancel = False
+        self.calibrate_fn = None
+        self.frame_fn = None
+        self.register_fn = None
+        self._calibration_active = False
+        self._calibration_status_at = 0.0
+        self._calibration_fail_sent = False
+        self._sweep_active = False
+        self._next_align = 0.0
         self._enroll_attempt = 0
         self._next_enroll = 0.0
         self._net = threading.RLock()
@@ -265,8 +318,8 @@ class DistSession:
         self.commands = []
         self._seen = set()
         self._ws_queue = []
-        self._explore_pending = None
-        self.explore_percent = None
+        self.explore_percent = self._load_explore()
+        self._explore_pending = self.explore_percent
         self.skip_armed = False
         self.sync_requested = False
         self.recorder = None
@@ -281,6 +334,7 @@ class DistSession:
         if self.killed:
             self.paused = True
             self.hud["task"] = "kill latched"
+            self.log.warning("Kill switch is latched. Clear it from the server or this PC, then press Resume. No tower will be placed until then.")
 
     # ---------------------------------------------------------------- connection
     def _ws_url(self):
@@ -295,6 +349,10 @@ class DistSession:
         return [str(t.get("name")) for t in (self.cfg.get("towers") or [])]
 
     def _n_slots(self):
+        from btd6ai.dist.layout import canonical_slots
+        slots = canonical_slots(self.cache.read_geometry() or {})
+        if slots:
+            return len(slots)
         return len(self.cfg.get("slots") or [])
 
     def recompute_fingerprint(self):
@@ -378,6 +436,7 @@ class DistSession:
     def bootstrap(self):
         """Register, sync, and apply the server hero. Does not start a game."""
         self.recompute_fingerprint()
+        self._restore_calibration_job()
         try:
             self.full_sync()
         except Exception as exc:
@@ -433,19 +492,35 @@ class DistSession:
             "requested_at": utc_now(),
             "client_version": CLIENT_VERSION,
             "protocol_version": PROTOCOL_VERSION,
-            "map_id": self.map_id,
             "mode": self.mode,
             "hero": self.hero,
             "fingerprint": self.fingerprint,
             "session_id": self.session_id,
         }
+        if not self.discover:
+            connect["map_id"] = self.map_id
         try:
             _status, reply, _hdr = self.http.call("POST", API + "/trainers/connect", body=connect)
         except ApiError as exc:
-            self.connected = False
-            self.session_id = ""
-            self._note_handshake_error(exc, "connect")
-            raise
+            detail = public_error(getattr(exc, "body", None), self.identity.get("trainer_token") or "")
+            if (not self.discover and exc.status == 409
+                    and "not provisioned" in str(detail).lower()):
+                # An unknown slug must not be retried. Discovery connects with no map id.
+                self.discover = True
+                self.profile_ready = False
+                connect.pop("map_id", None)
+                try:
+                    _status, reply, _hdr = self.http.call("POST", API + "/trainers/connect", body=connect)
+                except ApiError as again:
+                    self.connected = False
+                    self.session_id = ""
+                    self._note_handshake_error(again, "connect")
+                    raise
+            else:
+                self.connected = False
+                self.session_id = ""
+                self._note_handshake_error(exc, "connect")
+                raise
         session_id = ""
         if isinstance(reply, dict):
             session_id = str(reply.get("session_id") or "").strip()
@@ -458,7 +533,10 @@ class DistSession:
             self.publish_status()
             raise ApiError(0, {"error": self.block_reason}, False)
         self.session_id = session_id
+        self.http.session_id = session_id
         self.http.auth_blocked = False
+        if isinstance(reply, dict) and reply.get("sweep_revision") is not None:
+            self.sweep_revision = int(reply.get("sweep_revision") or self.sweep_revision or 0)
         self.http.invalid = False
         self.connected = True
         self.connection = "connected"
@@ -475,8 +553,14 @@ class DistSession:
                 self.recompute_fingerprint()
             if reply.get("map_revision") is not None:
                 self.revision = int(reply.get("map_revision") or 0)
+        if self.discover:
+            self.profile_ready = False
+            self.block_reason = "waiting for a calibration assignment or a published map"
+        else:
+            self.profile_ready = True
         self.log.info("Connected as %s (%s) for %s / %s / hero %s",
-                      self.identity["display_name"], self.identity["device_id"], self.map_id, self.mode, self.hero or "(server)")
+                      self.identity["display_name"], self.identity["device_id"],
+                      "(unprovisioned)" if self.discover else self.map_id, self.mode, self.hero or "(server)")
 
     def _apply_cached_hero(self):
         manifest = self.cache.read_manifest() or {}
@@ -527,6 +611,12 @@ class DistSession:
         prior = self.connection
         self.connection = "syncing"
         self.publish_status()
+        if self.discover and not self.profile_ready:
+            # No profile exists yet. Inventory and brain fetch would 404 or attach the wrong map.
+            self.connection = "connected"
+            self.last_sync = utc_now()
+            self.publish_status()
+            return
         merged = {"already_stored": [], "conflicts": [], "upload": [], "models": [], "knowledge": [], "geometry": []}
         try:
             self._full_sync_body(merged)
@@ -934,13 +1024,18 @@ class DistSession:
         if kind == "geometry" and not self.cache.read_geometry():
             # The fingerprint is computed from this file, so the first request cannot name it yet.
             query_fp = ""
+        query = {"map_id": spec.get("map_id") or self.map_id}
+        if kind == "geometry":
+            # The inventory sha may be the seed hash. The response header is the terrain that was sent.
+            if spec.get("sweep_revision"):
+                query["sweep_revision"] = spec.get("sweep_revision")
+        else:
+            query["fingerprint"] = query_fp
         data = None
         hdrs = {}
         for path in paths:
             try:
-                _status, data, hdrs = self.http.call(
-                    "GET", path, query={"map_id": spec.get("map_id") or self.map_id, "fingerprint": query_fp},
-                    accept_raw=True)
+                _status, data, hdrs = self.http.call("GET", path, query=query, accept_raw=True)
                 break
             except ApiError as exc:
                 if exc.status == 404 and path != paths[-1]:
@@ -955,7 +1050,11 @@ class DistSession:
             self.log.error(self.block_reason)
             return
         blob = bytes(data)
-        want = str(spec.get("sha256") or header_value(hdrs, "X-Sha256") or "")
+        announced = header_value(hdrs, "X-Sha256")
+        if kind == "geometry" and announced:
+            want = announced
+        else:
+            want = str(spec.get("sha256") or announced or "")
         if want and sha256_bytes(blob) != want:
             self.corrupt_block = True
             self.block_reason = "corrupt %s download; the previous copy is unchanged" % kind
@@ -972,6 +1071,7 @@ class DistSession:
         self.cache.activate_json(kind, staged, sha256_bytes(blob))
         if kind == "geometry":
             self.recompute_fingerprint()
+            self._note_geometry()
 
     def _fetch_reference(self):
         """Optional calibration image. A missing route leaves local calibration as it is."""
@@ -982,6 +1082,18 @@ class DistSession:
             return
         if not isinstance(data, (bytes, bytearray)) or not data:
             return
+        from btd6ai.dist.layout import reference_sha
+        want = reference_sha(self.cache.read_geometry() or {})
+        announced = header_value(_hdrs, "X-Sha256")
+        got = sha256_bytes(bytes(data))
+        if (want and got != want) or (announced and got != announced):
+            self.reference_ok = False
+            self.alignment_status = "failed"
+            self.block_reason = "the map reference image did not match its published hash"
+            self.log.error(self.block_reason)
+            return
+        self.reference_ok = True
+        self._note_geometry()
         dest = os.path.join(cache_dir(self.runs, self.map_id, "geometry"), "reference.jpg")
         try:
             os.makedirs(os.path.dirname(dest), exist_ok=True)
@@ -993,6 +1105,196 @@ class DistSession:
             os.replace(tmp, dest)
         except OSError:
             self.log.info("the map reference image could not be saved; calibration is unchanged")
+
+    def _needs_alignment(self):
+        from btd6ai.dist.layout import has_canonical
+        return has_canonical(self.cache.read_geometry() or {})
+
+    def _note_geometry(self):
+        """A new terrain revision keeps the slot transform. A new reference must be registered again."""
+        from btd6ai.dist.layout import has_canonical, reference_sha, sweep_revision
+        packet = self.cache.read_geometry() or {}
+        rev = sweep_revision(packet)
+        if rev:
+            self.sweep_revision = rev
+        if not has_canonical(packet):
+            return
+        if self.align_M is not None and self.alignment_status == "verified" and self.reference_ok:
+            self._apply_transform(self.align_M, self.alignment_rms)
+        else:
+            self.alignment_status = "waiting"
+            self.runtime_slots = []
+        if reference_sha(packet) and not self.reference_ok:
+            self.alignment_status = "waiting"
+
+    def _apply_transform(self, matrix, rms):
+        from btd6ai.dist.layout import apply_matrix, canonical_slots, dartling_spot, slot_aims, terrain_cells
+        packet = self.cache.read_geometry() or {}
+        slots = canonical_slots(packet)
+        if not slots:
+            return False
+        local = apply_matrix(matrix, [item["xy"] for item in slots])
+        self.align_M = matrix
+        self.runtime_slots = [list(point) for point in local]
+        self.cfg["slots"] = [list(point) for point in local]
+        self.cfg["slot_kinds"] = [item["kind"] for item in slots]
+        self.cfg["slot_big"] = [bool(item["large"]) for item in slots]
+        self.cfg["slot_room"] = [int(item.get("room") or 0) for item in slots]
+        screen = self.cfg.get("screen") or {}
+        width, height = int(screen.get("w") or 0), int(screen.get("h") or 0)
+        spot = dartling_spot(packet)
+        if spot is not None:
+            mapped = apply_matrix(matrix, [spot])[0]
+            if width > 0 and height > 0 and not (0 <= mapped[0] < width and 0 <= mapped[1] < height):
+                self.cfg["dartling_spot"] = None
+                self.log.warning("The server Dartling target is off this screen. Aiming will not click it.")
+            else:
+                self.cfg["dartling_spot"] = [int(mapped[0]), int(mapped[1])]
+        aims = slot_aims(packet)
+        if aims:
+            local_aims = []
+            for aim in aims:
+                if aim is None:
+                    local_aims.append(None)
+                    continue
+                point = apply_matrix(matrix, [aim])[0]
+                if width > 0 and height > 0 and not (0 <= point[0] < width and 0 <= point[1] < height):
+                    local_aims.append(None)
+                else:
+                    local_aims.append([int(point[0]), int(point[1])])
+            self.cfg["slot_aim"] = local_aims
+        disabled = []
+        if width > 0 and height > 0:
+            disabled = [i for i, (x, y) in enumerate(local) if not (0 <= x < width and 0 <= y < height)]
+        hud_off = self._hud_slots(local, width, height)
+        disabled = sorted(set(disabled) | set(hud_off))
+        self.disabled_slots = disabled
+        self.cfg["slot_off"] = list(disabled)
+        land, water, step = terrain_cells(packet, matrix)
+        land, water = self._mask_terrain(land, width, height), self._mask_terrain(water, width, height)
+        self._terrain = (land, water, step)
+        self.alignment_rms = None if rms is None else float(rms)
+        self.alignment_status = "verified"
+        self._terrain_key = (int(self.sweep_revision or 0), tuple(self.runtime_slots))
+        if self.disabled_slots:
+            self.log.warning("Alignment left %d slots off on this screen: %s",
+                             len(self.disabled_slots), ", ".join(str(i) for i in self.disabled_slots))
+        else:
+            self.log.info("Alignment verified. RMS %s. All %d slots are on this screen.",
+                          self.alignment_rms, len(self.runtime_slots))
+        if str(self.block_reason).startswith("calibrate this screen"):
+            self.block_reason = ""
+        return True
+
+    def _hud_slots(self, points, width, height):
+        if width <= 0 or height <= 0:
+            return []
+        try:
+            from btd6ai import slotscan
+            slotscan.fit_screen(width, height)
+        except Exception:
+            return []
+        return [i for i, (x, y) in enumerate(points) if slotscan.in_hud(x, y)]
+
+    def _mask_terrain(self, points, width, height):
+        if width <= 0 or height <= 0:
+            return list(points)
+        try:
+            from btd6ai import slotscan
+            slotscan.fit_screen(width, height)
+        except Exception:
+            slotscan = None
+        kept = []
+        for x, y in points:
+            if not (0 <= x < width and 0 <= y < height):
+                continue
+            if slotscan is not None and slotscan.in_hud(x, y):
+                continue
+            kept.append((x, y))
+        return kept
+
+    def verify_alignment(self, env=None, matrix=None, frame=None):
+        """Register this screen to the published reference. Does not move slots or rewrite the standalone map file."""
+        if not self._needs_alignment():
+            self.alignment_status = "verified"
+            return True
+        if self.in_game:
+            return self.alignment_status == "verified"
+        if matrix is None:
+            matrix, rms = self._register_frame(env, frame)
+            if matrix is None:
+                self.alignment_status = "failed" if rms == "failed" else "waiting"
+                self.block_reason = "calibrate this screen against the server map before play"
+                return False
+        else:
+            rms = 0.0
+        return self._apply_transform(matrix, rms)
+
+    def _register_frame(self, env, frame):
+        from btd6ai import screenmap
+        from btd6ai.dist.layout import reference_sha
+        packet = self.cache.read_geometry() or {}
+        path = os.path.join(cache_dir(self.runs, self.map_id, "geometry"), "reference.jpg")
+        if not self.reference_ok or not os.path.isfile(path):
+            return None, "waiting"
+        if frame is None and env is not None and getattr(env, "game", None) is not None:
+            try:
+                frame = env.game.frame()
+            except Exception:
+                frame = None
+        if frame is None:
+            return None, "waiting"
+        try:
+            import cv2
+            ref = cv2.imread(path)
+        except Exception:
+            ref = None
+        if ref is None:
+            return None, "failed"
+        from btd6ai.dist.layout import reference_scale
+        ref_scale = reference_scale(packet, ref.shape[1])
+        screen = self.cfg.get("screen") or {}
+        screen_w = float(screen.get("w") or 0)
+        img_scale = (float(frame.shape[1]) / screen_w) if screen_w > 0 else 1.0
+        fit = screenmap.register(ref, ref_scale, frame, img_scale)
+        if not fit or not fit.get("ok"):
+            self.alignment_rms = None if not fit else fit.get("rms")
+            return None, "failed"
+        if reference_sha(packet) and not self.reference_ok:
+            return None, "failed"
+        return fit.get("M"), fit.get("rms")
+
+    def apply_runtime(self, env):
+        """Put the transformed canonical slots and server terrain on this game. Safe only between games."""
+        if self.in_game or env is None or not self._needs_alignment():
+            return
+        if self.alignment_status != "verified" or not self.runtime_slots:
+            return
+        model = getattr(env, "model", None)
+        if model is not None:
+            model.slots = [tuple(point) for point in self.runtime_slots]
+            model.n_slots = len(model.slots)
+            model.slot_kind = list(self.cfg.get("slot_kinds") or [])
+            model.slot_off = set(self.disabled_slots)
+            model.slot_big = list(self.cfg.get("slot_big") or [])
+            if self.cfg.get("slot_room"):
+                model.slot_room = list(self.cfg.get("slot_room") or [])
+        env._server_terrain = getattr(self, "_terrain", ([], [], 20))
+        env._valid_pts = None
+        env.cfg = self.cfg
+
+    def slots_are_canonical(self, env=None):
+        from btd6ai.dist.layout import slots_match
+        if not self._needs_alignment():
+            return True
+        if self.alignment_status != "verified":
+            return False
+        actual = None
+        if env is not None and getattr(env, "model", None) is not None:
+            actual = getattr(env.model, "slots", None)
+        if actual is None:
+            actual = self.cfg.get("slots") or []
+        return slots_match(actual, self.runtime_slots)
 
     # ---------------------------------------------------------------- weights
     def attach(self, agent, env):
@@ -1043,6 +1345,13 @@ class DistSession:
             return False
         self.installed = True
         self.block_reason = ""
+        self.apply_runtime(env)
+        if self._needs_alignment() and not self.slots_are_canonical(env):
+            self.ready = False
+            self.block_reason = "calibrate this screen against the server map before play"
+            self.hud["task"] = "waiting for alignment"
+            self.publish_status()
+            return False
         self.ready = self.connection in ("connected", "offline_cache") and not self.corrupt_block
         if not self.active:
             self.active = self.cache.read_manifest() or {}
@@ -1051,9 +1360,14 @@ class DistSession:
         return self.ready
 
     def ready_for_game(self):
+        if self._calibration_active or str((self.calibration_job or {}).get("status") or "") in (
+                "scanning", "submitting", "submitted"):
+            return False
         if self.killed or self.corrupt_block or self.block_reason:
             return False
         if not self.installed or not self.ready:
+            return False
+        if self._needs_alignment() and not self.slots_are_canonical():
             return False
         return self.connection in ("connected", "offline_cache")
 
@@ -1070,6 +1384,8 @@ class DistSession:
             except OSError:
                 continue
             self.cache.activate_json(kind, path, sha256_bytes(blob))
+            if kind == "geometry":
+                self._note_geometry()
         self.staged_files = {}
         if self.cache.read_geometry():
             self.recompute_fingerprint()
@@ -1080,6 +1396,11 @@ class DistSession:
         self.promote_pending(agent, env)
         if not self.ready_for_game():
             return False
+        self.apply_runtime(env)
+        if self._needs_alignment() and not self.slots_are_canonical(env):
+            self.ready = False
+            self.block_reason = "calibrate this screen against the server map before play"
+            return False
         self.game_id = str(uuid.uuid4())
         self.game_started = time.time()
         self.in_game = True
@@ -1088,6 +1409,8 @@ class DistSession:
             "model_sha256": str((self.active or {}).get("sha256") or self.cache.model_sha()),
             "version": (self.active or {}).get("version"),
             "map_revision": int(self.revision),
+            "sweep_revision": int(self.sweep_revision or 0),
+            "alignment_verified": self.alignment_status == "verified",
             "fingerprint": self.fingerprint,
             "hero": self.hero,
             "mode": self.mode,
@@ -1097,7 +1420,7 @@ class DistSession:
             self.knowledge_before = snapshot_knowledge(env.model.k)
         except Exception:
             self.knowledge_before = {}
-        self.recorder = GameRecorder(_local_field(self.cfg, self.cache.read_geometry()))
+        self.recorder = GameRecorder(_local_field(self.cfg, self.cache.read_geometry(), self.align_M))
         trace.set_sink(self.recorder.on_trace)
         trace.note("hero_reset", hero=self.hero, as_tower=True, phase="game_start")
         self.hud["task"] = "in game"
@@ -1107,6 +1430,8 @@ class DistSession:
             "session_id": self.session_id,
             "map_id": self.map_id,
             "map_revision": self.frozen["map_revision"],
+            "sweep_revision": self.frozen.get("sweep_revision"),
+            "alignment_verified": self.frozen.get("alignment_verified"),
             "mode": self.mode,
             "hero": self.hero,
             "fingerprint": self.fingerprint,
@@ -1187,6 +1512,8 @@ class DistSession:
             "display_name": self.identity["display_name"],
             "map_id": self.frozen.get("map_id") or self.map_id,
             "map_revision": self.frozen.get("map_revision", self.revision),
+            "sweep_revision": self.frozen.get("sweep_revision"),
+            "alignment_verified": bool(self.frozen.get("alignment_verified")),
             "fingerprint": self.frozen.get("fingerprint") or self.fingerprint,
             "mode": self.frozen.get("mode") or self.mode,
             "hero": self.frozen.get("hero") or self.hero,
@@ -1395,7 +1722,10 @@ class DistSession:
         return reply
 
     # ---------------------------------------------------------------- controls
-    def poll(self, env, agent):
+    def pump(self, env=None, agent=None):
+        """Acknowledge queued server commands immediately, including during a placement."""
+        if self._closed:
+            return
         self._drain_inbox(env, agent)
         with self._lock:
             queued = list(self._ws_queue)
@@ -1404,18 +1734,61 @@ class DistSession:
             self.handle_command(cmd, env, agent, source="remote")
         self._apply_exploration(agent)
         self.enforce_hold(env)
+
+    def poll(self, env, agent):
+        self.pump(env, agent)
         self._live_alignment(env)
+        self.enforce_hold(env)
         if self.sync_requested and not self.in_game:
             self._consume_sync()
+        if not self.in_game:
+            self._retry_sweep_submit()
+            self._retry_calibration_submit()
+            if (self.calibration_job or {}).get("id"):
+                self._poll_calibration_status()
+            if self._needs_alignment() and self.alignment_status != "verified" and env is not None:
+                now = time.monotonic()
+                if now >= getattr(self, "_next_align", 0.0):
+                    self._next_align = now + 2.0
+                    self.verify_alignment(env)
+                    self.apply_runtime(env)
         self.publish_status()
 
+    def _explore_path(self):
+        return os.path.join(self.runs, "_distributed", "explore.json")
+
+    def _load_explore(self):
+        try:
+            with open(self._explore_path(), encoding="utf-8") as fh:
+                data = json.load(fh)
+            percent = float((data or {}).get("percent"))
+        except (OSError, TypeError, ValueError):
+            return None
+        if percent < 0 or percent > 100:
+            return None
+        return percent
+
+    def _save_explore(self, percent):
+        path = self._explore_path()
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump({"percent": float(percent)}, fh)
+            os.replace(tmp, path)
+        except OSError:
+            pass
+
     def _apply_exploration(self, agent):
-        if agent is None or self._explore_pending is None:
+        if self._explore_pending is None:
             return
-        percent = self._explore_pending
+        percent = float(self._explore_pending)
+        self.explore_percent = percent
+        self._save_explore(percent)
+        if agent is None:
+            return
         self._explore_pending = None
-        agent.explore_override = float(percent) / 100.0
-        self.explore_percent = float(percent)
+        agent.explore_override = percent / 100.0
         index = len(self.recorder.actions) if self.recorder is not None else 0
         if self.recorder is not None:
             self.recorder.note_exploration(percent, index)
@@ -1496,14 +1869,6 @@ class DistSession:
         action = str(cmd.get("action") or cmd.get("op") or "")
         cid = str(cmd.get("id") or "")
         now = datetime.now(timezone.utc)
-        if action == "clear_kill":
-            if source != "local":
-                return self._finish_ack(cmd, "rejected", "only a local operator can clear the kill latch")
-            clear_latch(self.runs)
-            self.killed = False
-            self.hud["task"] = "kill cleared"
-            self.log.info("Kill latch cleared locally. Automation stays paused until Resume.")
-            return self._finish_ack(cmd, "applied", "latch cleared; still paused")
         if cid and cid in self._seen:
             # One acknowledgement per action id, including when the socket and the heartbeat both deliver it.
             return {"id": cid, "action": action, "result": "rejected", "reason": "duplicate"}
@@ -1534,7 +1899,7 @@ class DistSession:
             return self._finish_ack(cmd, "applied", "paused")
         if action == "resume":
             if self.killed:
-                return self._finish_ack(cmd, "rejected", "kill latch is set; only a local operator can clear it")
+                return self._finish_ack(cmd, "rejected", "kill latch is set; clear_kill first")
             problems = self.alignment_problems() if env is not None and getattr(env, "game", None) is not None else []
             if problems:
                 return self._finish_ack(cmd, "rejected", "not resuming: " + ", ".join(problems))
@@ -1544,6 +1909,8 @@ class DistSession:
             self.enforce_hold(env)
             return self._finish_ack(cmd, "applied", "resumed")
         if action == "skip_round":
+            if self._calibration_active or str((self.calibration_job or {}).get("status") or "") in ("scanning", "submitting"):
+                return self._finish_ack(cmd, "rejected", "no action taken: calibration is in progress")
             if self.killed or self.paused:
                 return self._finish_ack(cmd, "rejected", "no action taken: automation is held")
             if env is None or not round_is_idle(env):
@@ -1561,8 +1928,21 @@ class DistSession:
                 release_inputs(env)
             self.hud["task"] = "killed"
             self.enforce_hold(env)
-            self.log.info("Kill switch latched. The game is left as it is. Only a local clear can release it.")
+            self.log.info("Kill switch latched. The game is left as it is. clear_kill or a local clear can release it.")
             return self._finish_ack(cmd, "applied", "latched")
+        if action == "clear_kill":
+            # Pause is durable before the latch file goes away. Resume is a separate command.
+            self.paused = True
+            self.skip_armed = False
+            if env is not None:
+                release_inputs(env)
+            self.enforce_hold(env)
+            clear_latch(self.runs)
+            self.killed = False
+            self.hud["task"] = "kill cleared"
+            self.enforce_hold(env)
+            self.log.info("Kill latch cleared. Automation stays paused until Resume.")
+            return self._finish_ack(cmd, "applied", "latch cleared; still paused")
         if action == "sync":
             if self.in_game:
                 self.sync_requested = True
@@ -1577,6 +1957,8 @@ class DistSession:
             if percent is None:
                 return self._finish_ack(cmd, "rejected", reason)
             self._explore_pending = percent
+            self.explore_percent = float(percent)
+            self._save_explore(percent)
             return self._finish_ack(cmd, "applied", "exploration %.1f%% at the next decision" % percent)
         return self._finish_ack(cmd, "rejected", "not handled")
 
@@ -1633,6 +2015,27 @@ class DistSession:
             if item.get("op") == "clear_kill":
                 self.handle_command({"action": "clear_kill", "id": item.get("id") or uuid.uuid4().hex}, env, agent, source="local")
                 continue
+            if item.get("op") == "align":
+                self.verify_alignment(env)
+                self.apply_runtime(env)
+                continue
+            if item.get("op") == "sweep_start":
+                self.run_assigned_sweep(env)
+                continue
+            if item.get("op") == "sweep_cancel":
+                self.sweep_cancel = True
+                self.cancel_assigned_sweep("cancelled by the operator on this PC")
+                continue
+            if item.get("op") == "calibration_scan":
+                if self._calibration_active:
+                    continue
+                self.run_prepared_calibration(env)
+                continue
+            if item.get("op") == "calibration_cancel":
+                self.calibration_cancel = True
+                if not self._calibration_active:
+                    self.cancel_calibration("cancelled by the operator on this PC")
+                continue
             cmd = item.get("command") if isinstance(item.get("command"), dict) else item
             self.handle_command(cmd, env, agent, source=str(item.get("source") or "local"))
 
@@ -1645,6 +2048,686 @@ class DistSession:
         beat.start()
         live.start()
         self._threads = [beat, live]
+
+    def _note_assignments(self, rows):
+        """Remember the server's assignment. Scanning starts only when the operator asks."""
+        mine = [row for row in rows or [] if isinstance(row, dict) and row.get("map_id") in (None, "", self.map_id)]
+        if not mine:
+            if self.sweep_job.get("status") in ("assigned", "scanning"):
+                self.sweep_job = {}
+            return
+        job = dict(mine[0])
+        saved = {}
+        try:
+            from btd6ai.dist.sweep import load_job
+            saved = load_job(self.runs)
+        except Exception:
+            saved = {}
+        if saved.get("id") == job.get("id") and saved.get("candidate"):
+            job["status"] = saved.get("status") or job.get("status")
+            job["candidate"] = saved.get("candidate")
+        self.sweep_job = job
+
+    def _finite_rms(self):
+        try:
+            value = float(self.alignment_rms)
+        except (TypeError, ValueError):
+            return None
+        if value != value or value in (float("inf"), float("-inf")):
+            return None
+        return value
+
+    def _sweep_stop(self):
+        job = self.sweep_job or {}
+        lost = bool(getattr(self, "_sweep_active", False)) and not job.get("id")
+        cancelled = str(job.get("status") or "") in ("cancelled", "failed", "rejected")
+        return bool(self.sweep_cancel or self.killed or self.stop.is_set() or self.paused or lost or cancelled)
+
+    def run_assigned_sweep(self, env=None):
+        """Claim and scan only while idle. A running game is left alone."""
+        from btd6ai.dist import sweep as sweepmod
+        if self.in_game:
+            self.sweep_job["message"] = "waiting for the current game to end"
+            self.publish_status()
+            return
+        if self.killed or self.paused:
+            self.sweep_job["message"] = "the scan waits until this PC is not held"
+            return
+        job = dict(self.sweep_job or {})
+        if not job.get("id") or str(job.get("device_id") or self.identity["device_id"]) != self.identity["device_id"]:
+            self.sweep_job["message"] = "no sweep is assigned to this PC"
+            return
+        if job.get("map_id") not in (None, "", self.map_id):
+            self.sweep_job["message"] = "open the assigned map before scanning"
+            return
+        if not self.connected or not self.session_id:
+            self.sweep_job["message"] = "connect before claiming the sweep"
+            return
+        self.sweep_cancel = False
+        self.send_heartbeat()
+        try:
+            _status, claimed, _hdr = self.http.call("POST", API + "/sweeps/" + str(job["id"]) + "/claim", body={
+                "device_id": self.identity["device_id"], "session_id": self.session_id})
+        except ApiError as exc:
+            self.sweep_job["message"] = "sweep claim was refused (%s)" % exc.status
+            self.publish_status()
+            return
+        if isinstance(claimed, dict):
+            job.update(claimed)
+        self.sweep_job = job
+        self._sweep_active = True
+        sweepmod.save_job(self.runs, {"id": job.get("id"), "status": "scanning"})
+        try:
+            land, water = self._scan_assigned(env)
+            from btd6ai.dist.layout import grids_from_hits
+            land_grid, water_grid = grids_from_hits(self.cache.read_geometry() or {}, self.align_M, land, water)
+            reply = sweepmod.submit_candidate(
+                self, job, land_grid, water_grid,
+                "trainer probe of the published lattice after image registration")
+            self.sweep_job = dict(reply)
+            self.sweep_job["message"] = "submitted; waiting for the server review"
+        except Exception as exc:
+            self.cancel_assigned_sweep(str(exc)[:200] or "sweep failed")
+        self._sweep_active = False
+        self.publish_status()
+
+    def _scan_assigned(self, env):
+        if self.scan_fn is not None:
+            return self.scan_fn(self)
+        if self.alignment_status != "verified" or self.align_M is None:
+            raise RuntimeError("calibrate this screen before scanning")
+        self.send_heartbeat()
+        game = getattr(env, "game", None) if env is not None else None
+        if game is None:
+            raise RuntimeError("open the assigned empty map before scanning")
+        from btd6ai import campaign as C
+        from btd6ai.dist.sweep import probe_lattice
+        roster = [n for n in C.roster_for(self.mode, C.extras_count(0)) if C.TOWER_BY_NAME[n].get("hotkey")]
+        land_key, water_key = C.scan_probe_keys(roster)
+        return probe_lattice(game, self.cache.read_geometry() or {}, self.align_M, land_key, water_key, self._sweep_stop)
+
+    def cancel_assigned_sweep(self, reason):
+        job = self.sweep_job or {}
+        self.sweep_cancel = True
+        if job.get("id") and self.connected and self.session_id and job.get("status") in ("assigned", "scanning", "submitting"):
+            try:
+                self.http.call("POST", API + "/sweeps/" + str(job["id"]) + "/fail", body={
+                    "device_id": self.identity["device_id"],
+                    "session_id": self.session_id,
+                    "reason": reason if len(reason) >= 2 else "sweep stopped",
+                })
+            except ApiError:
+                pass
+        job["status"] = "failed"
+        job["message"] = reason
+        self.sweep_job = job
+        self.publish_status()
+
+    def adopt_published_layout(self, cfg=None):
+        """Copy the server's ordered slots into the runtime config. Does not invent positions."""
+        from btd6ai.dist.layout import canonical_slots
+        cfg = self.cfg if cfg is None else cfg
+        slots = canonical_slots(self.cache.read_geometry() or {})
+        if not slots:
+            return False
+        if self.runtime_slots and len(self.runtime_slots) == len(slots):
+            cfg["slots"] = [list(point) for point in self.runtime_slots]
+        else:
+            cfg["slots"] = [list(item["xy"]) for item in slots]
+        cfg["slot_kinds"] = [item["kind"] for item in slots]
+        cfg["slot_big"] = [bool(item["large"]) for item in slots]
+        cfg["slot_room"] = [int(item.get("room") or 0) for item in slots]
+        return True
+
+    def layout_mismatch(self, env):
+        if env is None or getattr(env, "model", None) is None:
+            return False
+        return int(getattr(env.model, "n_slots", 0) or 0) != int(self._n_slots() or 0)
+
+    def _restore_calibration_job(self):
+        from btd6ai.dist.calibrate import load_job
+        if (self.calibration_job or {}).get("id"):
+            return
+        saved = load_job(self.runs)
+        if saved.get("id"):
+            self.calibration_job = dict(saved)
+
+    def _note_calibrations(self, rows):
+        from btd6ai.dist.calibrate import assignments_from, load_job
+        mine = [row for row in assignments_from(rows)
+                if str(row.get("device_id") or self.identity["device_id"]) == self.identity["device_id"]]
+        saved = {}
+        try:
+            saved = load_job(self.runs)
+        except Exception:
+            saved = {}
+        current = dict(self.calibration_job or {})
+        pending_other = bool(saved.get("payload") and saved.get("id") and current.get("id")
+                             and str(saved.get("id")) != str(current.get("id")))
+        if pending_other:
+            return
+        if saved.get("payload") and saved.get("id") and str(saved.get("status") or "") in ("submitting", "submitted"):
+            if not mine or str(mine[0].get("id")) != str(saved.get("id")):
+                kept = dict(current or saved)
+                kept["id"] = saved.get("id")
+                kept["payload"] = saved.get("payload")
+                kept["status"] = saved.get("status") or kept.get("status")
+                self.calibration_job = kept
+                return
+        if not mine:
+            # Disappearance from the active list is not a rejection. Keep submitted and terminal history.
+            if str(current.get("status") or "") in ("assigned",) and not self._calibration_active:
+                self._poll_calibration_status(force=True)
+            return
+        job = dict(mine[0])
+        if saved.get("id") == job.get("id") and saved.get("payload"):
+            job["payload"] = saved.get("payload")
+            if str(saved.get("status") or "") in ("submitting", "submitted"):
+                job["status"] = saved.get("status")
+        if current.get("id") == job.get("id") and str(current.get("status") or "") in (
+                "submitted", "published", "rejected", "cancelled", "failed"):
+            return
+        self.calibration_job = job
+        if not self.calibration_phase:
+            self.calibration_phase = "Awaiting prepared challenge"
+
+    def _apply_calibration_status(self, status):
+        if not isinstance(status, dict) or not status.get("id"):
+            return
+        current = dict(self.calibration_job or {})
+        if current.get("id") and str(current.get("id")) != str(status.get("id")):
+            return
+        merged = dict(current)
+        merged.update(status)
+        if current.get("payload"):
+            merged["payload"] = current.get("payload")
+        state = str(status.get("status") or "")
+        reason = str(status.get("decision") or status.get("reason") or status.get("message") or "")
+        if reason:
+            merged["message"] = reason
+        self.calibration_job = merged
+        try:
+            from btd6ai.dist.calibrate import load_job, save_job
+            saved = load_job(self.runs, status.get("id"))
+            saved.update({"id": status.get("id"), "status": state or saved.get("status")})
+            if merged.get("payload"):
+                saved["payload"] = merged.get("payload")
+            save_job(self.runs, saved)
+        except Exception:
+            pass
+        if state == "submitted":
+            self.calibration_phase = "Awaiting approval"
+        elif state == "published":
+            self.calibration_phase = "Published"
+            if not self.in_game and not self._calibration_active:
+                self.sync_requested = True
+        elif state == "rejected":
+            self.calibration_phase = "Rejected"
+        elif state == "cancelled":
+            self.calibration_phase = "Cancelled"
+            self.calibration_cancel = True
+        elif state == "failed":
+            self.calibration_phase = "Failed"
+            self.calibration_cancel = True
+        elif state == "assigned" and not self._calibration_active:
+            self.calibration_phase = self.calibration_phase or "Awaiting prepared challenge"
+        self.publish_status()
+
+    def _poll_calibration_status(self, force=False):
+        from btd6ai.dist import calibrate as cal
+        job = self.calibration_job or {}
+        job_id = job.get("id")
+        if not job_id or not self.connected or not self.session_id:
+            return {}
+        now = time.monotonic()
+        if not force and now < self._calibration_status_at:
+            return {}
+        self._calibration_status_at = now + cal.STATUS_POLL_S
+        status = cal.job_status(self, job_id)
+        if status:
+            self._apply_calibration_status(status)
+        return status
+
+    def _calibration_stop(self):
+        job = self.calibration_job or {}
+        if self._calibration_active:
+            self._poll_calibration_status()
+            job = self.calibration_job or {}
+        lost = bool(self._calibration_active) and not job.get("id")
+        cancelled = str(job.get("status") or "") in ("cancelled", "failed", "rejected")
+        uncertain = self._calibration_active and (not self.connected or not self.session_id or self._closed)
+        return bool(self.calibration_cancel or self.killed or self.paused or self.stop.is_set()
+                    or lost or cancelled or uncertain or self.in_game)
+
+    def _set_calibration_phase(self, phase, detail="", beat=True):
+        self.calibration_phase = phase
+        self.calibration_detail = str(detail or "")
+        if not self.in_game:
+            self.hud["task"] = phase
+        if detail:
+            self.calibration_job["message"] = detail
+        self.publish_status()
+        if not beat:
+            return
+        try:
+            self.send_heartbeat()
+        except Exception:
+            pass
+
+    def _calibration_fail_message(self, exc):
+        from btd6ai.dist.httpapi import public_error
+        if isinstance(exc, ApiError):
+            detail = public_error(exc.body, self.identity.get("trainer_token") or "")
+            text = ("HTTP %s %s" % (exc.status, detail)).strip()
+            return text[:240] or "calibration failed"
+        text = str(exc or "calibration failed").strip() or "calibration failed"
+        return text[:240]
+
+    def _ensure_assignment_geometry(self, job):
+        """Use the assignment map's published geometry. Never register against another map's cache."""
+        from btd6ai.dist.layout import field_array, lattice, reference_sha, sweep_revision
+        assigned = str(job.get("map_id") or "")
+        new_map = job.get("base_fingerprint") in (None, "")
+        if new_map:
+            return {}
+        if assigned and assigned != self.map_id:
+            raise RuntimeError("Switch trainer to %s and open challenge" % assigned)
+        packet = self.cache.read_geometry() or {}
+        want_fp = str(job.get("base_fingerprint") or "")
+        want_rev = int(job.get("base_revision") or 0)
+        have_fp = str(packet.get("fingerprint") or self.fingerprint or "")
+        have_rev = int(sweep_revision(packet) or self.sweep_revision or 0)
+        stale = (not packet or lattice(packet) is None or not field_array(packet)
+                 or (want_fp and have_fp and want_fp != have_fp)
+                 or (want_rev and have_rev and want_rev != have_rev)
+                 or not self.reference_ok)
+        if stale and self.connected and self.session_id:
+            self.full_sync()
+            packet = self.cache.read_geometry() or {}
+            have_fp = str(packet.get("fingerprint") or self.fingerprint or "")
+            have_rev = int(sweep_revision(packet) or self.sweep_revision or 0)
+        if lattice(packet) is None or not field_array(packet):
+            raise RuntimeError("the assigned map geometry is missing")
+        if want_fp and have_fp and want_fp != have_fp:
+            raise RuntimeError("cached geometry does not match the assigned fingerprint")
+        if want_rev and have_rev and want_rev != have_rev:
+            raise RuntimeError("cached geometry does not match the assigned sweep revision")
+        if reference_sha(packet) and not self.reference_ok:
+            self._fetch_reference()
+        if reference_sha(packet) and not self.reference_ok:
+            raise RuntimeError("the assigned map reference did not match its published hash")
+        return packet
+
+    def _grab_calibration_frame(self, env, game):
+        if self.frame_fn is not None:
+            frame = self.frame_fn(self)
+            if frame is None:
+                raise RuntimeError("the game screenshot is missing")
+            return frame
+        if game is None:
+            raise RuntimeError("open the prepared challenge on the game display before scanning")
+        try:
+            from btd6ai import winutil
+            winutil.focus_window()
+        except Exception:
+            pass
+        for left in (3, 2, 1):
+            self._set_calibration_phase("Aligning", "focus the game, %d" % left)
+            if hasattr(game, "sleep"):
+                from btd6ai.envbase import AutomationHeld, UserStop
+                try:
+                    game.sleep(1.0)
+                except (UserStop, AutomationHeld):
+                    raise RuntimeError("calibration stopped")
+        frame = game.frame()
+        if frame is None:
+            raise RuntimeError("the game screenshot is missing")
+        state = ""
+        try:
+            state = game.state(frame)
+        except Exception:
+            state = ""
+        if state in ("victory", "defeat", "paused", "reward"):
+            raise RuntimeError("the prepared challenge is not on an empty idle screen")
+        if state == "other":
+            # Custom challenges sometimes miss the Play-button anchor. Reject only terminal screens.
+            pass
+        elif state and state != "idle":
+            raise RuntimeError("the prepared challenge is not idle")
+        return frame
+
+    def _preflight_calibration(self, env, job):
+        """Fresh alignment from an actual game frame. Claim happens only after this succeeds."""
+        from btd6ai.dist.layout import lattice
+        new_map = job.get("base_fingerprint") in (None, "")
+        game = getattr(env, "game", None) if env is not None else None
+        if game is None and self.frame_fn is None:
+            if getattr(self.args, "sim", False):
+                raise RuntimeError("open the prepared challenge on the game display before scanning")
+            from btd6ai.game_io import Game
+            game = Game(self.cfg, stop_check=self._calibration_stop)
+            game.command_pump = lambda: self.pump(env, None)
+            game.hold_check = lambda: self.killed or self.paused
+        self._set_calibration_phase("Aligning")
+        if not new_map:
+            self._ensure_assignment_geometry(job)
+        frame = self._grab_calibration_frame(env, game)
+        if new_map:
+            matrix = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+            self.align_M = matrix
+            self.alignment_status = "verified"
+            self.alignment_rms = 0.0
+            return game, frame, matrix
+        if self.register_fn is not None:
+            matrix = self.register_fn(self, frame)
+            if matrix is None:
+                raise RuntimeError("this screen did not match the assigned map reference")
+            if not self.verify_alignment(matrix=matrix, frame=frame):
+                raise RuntimeError("this screen did not match the assigned map reference")
+            return game, frame, self.align_M
+        if not self.verify_alignment(frame=frame):
+            if self.alignment_status == "waiting":
+                raise RuntimeError("the assigned map reference is not ready")
+            rms = self.alignment_rms
+            detail = "this screen did not match the assigned map reference"
+            if rms is not None:
+                detail += " (RMS %s)" % rms
+            raise RuntimeError(detail)
+        if self.align_M is None or lattice(self.cache.read_geometry() or {}) is None:
+            raise RuntimeError("alignment did not produce a usable transform")
+        return game, frame, self.align_M
+
+    def run_prepared_calibration(self, env=None):
+        """Claim and scan only after the operator confirms the prepared challenge."""
+        from btd6ai.dist import calibrate as cal
+        from btd6ai.dist.httpapi import public_error
+        if self._calibration_active:
+            return
+        if self.in_game:
+            self.calibration_job["message"] = "waiting for the current game to end"
+            self.publish_status()
+            return
+        if self.killed or self.paused:
+            self.calibration_job["message"] = "the scan waits until this PC is not held"
+            self.publish_status()
+            return
+        job = dict(self.calibration_job or {})
+        if not job.get("id") or str(job.get("device_id") or self.identity["device_id"]) != self.identity["device_id"]:
+            self.calibration_job["message"] = "no calibration is assigned to this PC"
+            self.publish_status()
+            return
+        if str(job.get("status") or "") in ("submitted", "published", "rejected", "cancelled", "failed"):
+            self.calibration_job["message"] = "this calibration is no longer waiting for a scan"
+            self.publish_status()
+            return
+        assigned = str(job.get("map_id") or "")
+        new_map = job.get("base_fingerprint") in (None, "")
+        if assigned and assigned != self.map_id and not new_map:
+            self.calibration_job["message"] = "Switch trainer to %s and open challenge" % assigned
+            self.publish_status()
+            return
+        if not self.connected or not self.session_id:
+            self.calibration_job["message"] = "connect before claiming the calibration"
+            self.publish_status()
+            return
+        self.calibration_cancel = False
+        self._calibration_fail_sent = False
+        self._set_calibration_phase("Awaiting prepared challenge")
+        try:
+            game, frame, matrix = self._preflight_calibration(env, job)
+        except Exception as exc:
+            self.calibration_job["message"] = self._calibration_fail_message(exc)
+            self.calibration_phase = "Failed"
+            self.publish_status()
+            return
+        try:
+            claimed = cal.claim(self, job)
+        except ApiError as exc:
+            detail = public_error(exc.body, self.identity.get("trainer_token") or "")
+            self.calibration_job["message"] = ("HTTP %s %s" % (exc.status, detail)).strip()
+            self.publish_status()
+            return
+        job.update(claimed)
+        self.calibration_job = job
+        self._calibration_active = True
+        cal.save_job(self.runs, {"id": job.get("id"), "status": "scanning"})
+        try:
+            if self.calibrate_fn is not None:
+                payload = self.calibrate_fn(self)
+            else:
+                payload = self._capture_calibration(env, job, game=game, empty=frame, matrix=matrix)
+            self._set_calibration_phase("Uploading")
+            reply = cal.submit_payload(self, job, payload)
+            self.calibration_job = dict(reply)
+            self.calibration_job["message"] = "submitted; waiting for the server review"
+            self._set_calibration_phase("Awaiting approval")
+        except ApiError as exc:
+            status = cal.job_status(self, job.get("id"))
+            if str(status.get("status") or "") in ("submitted", "published", "rejected", "cancelled", "failed"):
+                self._apply_calibration_status(status)
+            elif exc.retryable or exc.status in (0, 401, 429) or exc.status >= 500:
+                saved = cal.load_job(self.runs, job.get("id"))
+                saved["status"] = "submitting"
+                cal.save_job(self.runs, saved)
+                self.calibration_job["status"] = "submitting"
+                self.calibration_job["message"] = self._calibration_fail_message(exc)
+                self._set_calibration_phase("Uploading", self.calibration_job["message"])
+            else:
+                self.cancel_calibration(self._calibration_fail_message(exc))
+        except Exception as exc:
+            status = cal.job_status(self, job.get("id"))
+            if str(status.get("status") or "") in ("cancelled", "rejected", "failed", "published", "submitted"):
+                self._apply_calibration_status(status)
+            else:
+                self.cancel_calibration(self._calibration_fail_message(exc))
+        self._calibration_active = False
+        self.publish_status()
+
+    def _capture_calibration(self, env, job, game=None, empty=None, matrix=None):
+        from btd6ai import campaign as C
+        from btd6ai.dist import calibrate as cal
+        from btd6ai.dist.layout import classify_lattice, lattice
+        from btd6ai.dist.sweep import probe_lattice
+        if self._calibration_stop():
+            raise RuntimeError("calibration stopped")
+        if game is None:
+            game = getattr(env, "game", None) if env is not None else None
+        if game is None and self.frame_fn is None:
+            if getattr(self.args, "sim", False):
+                raise RuntimeError("open the prepared challenge on the game display before scanning")
+            from btd6ai.game_io import Game
+            game = Game(self.cfg, stop_check=self._calibration_stop)
+            game.command_pump = lambda: self.pump(env, None)
+            game.hold_check = lambda: self.killed or self.paused
+        if empty is None:
+            empty = game.frame() if game is not None else self._grab_calibration_frame(env, game)
+        new_map = job.get("base_fingerprint") in (None, "")
+        packet = self.cache.read_geometry() or {}
+        matrix = matrix if matrix is not None else self.align_M
+        jpeg = None
+        if new_map:
+            frame, field, step_x, step_y = cal.new_map_frame(empty)
+            jpeg = cal.reduced_jpeg(empty)
+            matrix = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+            packet = {
+                "map_id": job.get("map_id"),
+                "reference_screen": frame,
+                "geometry": {"field": field, "canonical": {"frame": frame},
+                             "scan": {"land_grid": ["0"], "water_grid": ["0"], "step_x": step_x, "step_y": step_y}},
+            }
+            rows, cols = cal.lattice_shape(field, step_x, step_y)
+            blank = ["0" * cols for _ in range(rows)]
+            packet["geometry"]["scan"]["land_grid"] = blank
+            packet["geometry"]["scan"]["water_grid"] = blank
+            base = cal.new_map_envelope(job, frame, field, step_x, step_y, jpeg)
+        else:
+            if lattice(packet) is None:
+                raise RuntimeError("the published lattice is missing")
+            base = cal.existing_envelope(packet, job)
+            field = base["field"]
+        land_key, water_key = cal.calibration_probe_keys()
+        local_size = (int(empty.shape[1]), int(empty.shape[0]))
+        classified = classify_lattice(packet, matrix, local_size[0], local_size[1])
+        coarse = cal.select_probe_points(classified, cal.slot_keep_points(packet, classified))
+        self._set_calibration_phase(
+            "Terrain land", "%d probes, %d HUD exclusions" % (len(coarse), classified["excluded"]))
+        land_hits, water_hits = probe_lattice(
+            game, packet, matrix, land_key, water_key, self._calibration_stop,
+            on_progress=lambda text: self._set_calibration_phase("Terrain land", text, beat=False))
+        land_grid = cal.hits_to_grid(packet, matrix, land_hits, local_size)
+        self._set_calibration_phase("Terrain water")
+        water_grid = cal.hits_to_grid(packet, matrix, water_hits, local_size)
+        if not cal.disjoint(land_grid, water_grid):
+            raise RuntimeError("land and water overlap")
+        self._set_calibration_phase("Large clearance")
+        large_hits = None
+        for name in C.BIG_PROBES:
+            key = C.TOWER_BY_NAME.get(name, {}).get("hotkey")
+            if not key:
+                continue
+            found = cal.probe_key_hits(
+                game, packet, matrix, key, self._calibration_stop, label=name,
+                on_progress=lambda text: self._set_calibration_phase("Large clearance", text, beat=False))
+            large_hits = found if large_hits is None else {pt: large_hits[pt] and found[pt] for pt in large_hits}
+        if large_hits is None:
+            raise RuntimeError("no large-tower probe was available")
+        large_raw = cal.hits_to_grid(packet, matrix, large_hits, local_size)
+        large_grid = cal.and_grids(large_raw, land_grid)
+        if not cal.subset_of(large_grid, land_grid):
+            raise RuntimeError("large clearance is not a subset of land")
+        if not new_map:
+            ok, reason = cal.retained_slots_ok(packet, land_grid, water_grid, large_grid)
+            if not ok:
+                raise RuntimeError(reason)
+        game.clear_placement()
+        self._set_calibration_phase("Track filling")
+        from btd6ai import slotscan
+        canon_w = int(base["reference_screen"]["w"])
+        canon_h = int(base["reference_screen"]["h"])
+        slotscan.fit_screen(canon_w, canon_h)
+        captured = cal.capture_wave(
+            game, empty, self._calibration_stop,
+            on_progress=lambda text: self._set_calibration_phase(
+                "Track filling" if str(text).startswith("waiting") else (
+                    "Validating" if str(text).startswith("analyzing") else "Track capture"),
+                str(text), beat=False),
+            matrix=matrix, canon_size=(canon_w, canon_h), field=field, hud_boxes=slotscan.HUD_BOXES)
+        self._set_calibration_phase("Validating")
+        if isinstance(captured, dict):
+            line, usable = captured["line"], captured["usable"]
+            color, round_end = captured["color"], captured["round_end"]
+        else:
+            frames, round_end = captured
+            empty_c = cal.warp_canonical(empty, matrix, canon_w, canon_h)
+            frames_c = [cal.warp_canonical(frame, matrix, canon_w, canon_h) for frame in frames]
+            color = cal.detect_color(frames_c, empty_c)
+            if color not in ("purple", "blue"):
+                raise RuntimeError("the prepared wave was not purple or blue")
+            line, usable = cal.accumulate_track(
+                frames_c, empty_c, color, field, slotscan.HUD_BOXES, stop_check=self._calibration_stop)
+        track_grid = cal.rasterize_track(line, field, base["step_x"], base["step_y"])
+        if usable < cal.MIN_FRAMES or not cal.track_complete(track_grid):
+            raise RuntimeError("the captured track is incomplete")
+        if self._calibration_stop():
+            raise RuntimeError("calibration stopped")
+        status = cal.job_status(self, job.get("id"))
+        if str(status.get("status") or "") in ("cancelled", "failed", "rejected"):
+            self._apply_calibration_status(status)
+            raise RuntimeError(str(status.get("decision") or "the server cancelled this calibration"))
+        return cal.finish_payload(base, land_grid, water_grid, large_grid, track_grid, usable, color, round_end)
+
+    def cancel_calibration(self, reason):
+        from btd6ai.dist import calibrate as cal
+        job = dict(self.calibration_job or {})
+        self.calibration_cancel = True
+        status = {}
+        if job.get("id") and self.connected and self.session_id:
+            status = cal.job_status(self, job.get("id"))
+            if status:
+                self._apply_calibration_status(status)
+                job = dict(self.calibration_job or job)
+        state = str((status or job).get("status") or "")
+        if state in ("cancelled", "rejected", "failed", "published", "submitted"):
+            if state == "cancelled":
+                self.calibration_phase = "Cancelled"
+            return
+        if (job.get("id") and self.connected and self.session_id
+                and state in ("assigned", "scanning", "submitting")
+                and not self._calibration_fail_sent):
+            cal.fail_job(self, job, reason)
+            self._calibration_fail_sent = True
+            later = cal.job_status(self, job.get("id"))
+            if later:
+                self._apply_calibration_status(later)
+                if str(later.get("status") or "") in ("cancelled", "rejected", "failed", "submitted", "published"):
+                    return
+        job["status"] = "failed"
+        job["message"] = reason
+        self.calibration_job = job
+        try:
+            saved = cal.load_job(self.runs, job.get("id"))
+            saved.update({"id": job.get("id"), "status": "failed", "message": reason})
+            if job.get("payload"):
+                saved["payload"] = job.get("payload")
+            cal.save_job(self.runs, saved)
+        except Exception:
+            pass
+        self._set_calibration_phase("Failed", reason)
+
+    def _retry_calibration_submit(self):
+        from btd6ai.dist import calibrate as cal
+        saved = cal.load_job(self.runs)
+        body = saved.get("payload")
+        if not isinstance(body, dict) or saved.get("status") not in ("submitting", "submitted"):
+            return
+        if not self.connected or not self.session_id or not saved.get("id"):
+            return
+        status = cal.job_status(self, saved.get("id"))
+        if status:
+            self._apply_calibration_status(status)
+            state = str(status.get("status") or "")
+            if state in ("submitted", "published", "rejected", "cancelled", "failed"):
+                saved["status"] = state
+                if state != "submitted":
+                    saved["payload"] = saved.get("payload")
+                cal.save_job(self.runs, saved)
+                return
+        if saved.get("status") == "submitted":
+            return
+        if str((status or {}).get("status") or saved.get("status") or "") not in ("scanning", "submitting"):
+            return
+        try:
+            reply = cal.submit_payload(self, {"id": saved["id"]}, body)
+        except ApiError:
+            return
+        if isinstance(reply, dict):
+            saved["status"] = str(reply.get("status") or saved.get("status"))
+            cal.save_job(self.runs, saved)
+            self.calibration_job = dict(reply)
+
+    def _retry_sweep_submit(self):
+        from btd6ai.dist import sweep as sweepmod
+        saved = sweepmod.load_job(self.runs)
+        body = saved.get("candidate")
+        if not isinstance(body, dict) or saved.get("status") not in ("submitting", "submitted"):
+            return
+        if not self.connected or not self.session_id or not saved.get("id"):
+            return
+        body = dict(body)
+        body["device_id"] = self.identity["device_id"]
+        body["session_id"] = self.session_id
+        try:
+            _status, reply, _hdr = self.http.call(
+                "POST", API + "/sweeps/" + str(saved["id"]) + "/submit", body=body, timeout=60.0)
+        except ApiError:
+            return
+        if isinstance(reply, dict):
+            saved["status"] = str(reply.get("status") or saved.get("status"))
+            sweepmod.save_job(self.runs, saved)
+            self.sweep_job = dict(reply)
+            if reply.get("status") in ("published", "rejected", "cancelled", "failed"):
+                saved["candidate"] = None
+                sweepmod.save_job(self.runs, saved)
 
     def _consume_sync(self):
         """Run one inventory sync. Simultaneous callers share the handshake and do not open two sessions."""
@@ -1733,7 +2816,33 @@ class DistSession:
             "kill_reachable": bool(self.connected and self.session_id),
             "paused": self.paused,
             "pending_model_id": (self.staged_model or {}).get("manifest", {}).get("model_id"),
+            "map_revision": int(self.frozen.get("map_revision") or self.revision or 0) if self.in_game else int(self.revision or 0),
+            "sweep_revision": int(self.frozen.get("sweep_revision") or self.sweep_revision or 0) if self.in_game else int(self.sweep_revision or 0),
+            "alignment_status": self.alignment_status,
+            "alignment_rms": self._finite_rms(),
+            "disabled_slots": len(self.disabled_slots),
         }
+        job = self.calibration_job or {}
+        scanning = bool(self._calibration_active) or str(job.get("status") or "") in ("scanning", "submitting")
+        if self.in_game:
+            pass
+        elif scanning and job.get("id"):
+            body["game_id"] = None
+            body["calibration_job_id"] = str(job.get("id"))
+            body["calibration_phase"] = str(self.calibration_phase or job.get("status") or "")
+            body["calibration_detail"] = str(self.calibration_detail or job.get("message") or "")[:180]
+            body["task"] = self.calibration_phase or body.get("task")
+            if job.get("map_id") and (self.discover or str(job.get("map_id")) == str(self.map_id)
+                                      or job.get("base_fingerprint") in (None, "")):
+                body["map_id"] = job.get("map_id")
+        elif job.get("id"):
+            body["calibration_job_id"] = str(job.get("id"))
+            body["calibration_phase"] = str(self.calibration_phase or job.get("status") or "")
+            body["calibration_detail"] = str(self.calibration_detail or job.get("message") or "")[:180]
+            if self.discover:
+                body["map_id"] = None
+        elif self.discover:
+            body["map_id"] = None
         try:
             _status, reply, _hdr = self.http.call("POST", API + "/trainers/heartbeat", body=body, timeout=8.0)
         except ApiError as exc:
@@ -1764,6 +2873,19 @@ class DistSession:
         if isinstance(reply, dict):
             for cmd in reply.get("pending_commands") or []:
                 self._queue_command(cmd)
+            if reply.get("current_sweep_revision") and not self.in_game:
+                # The heartbeat names the published terrain. The bytes still have to be fetched and hashed.
+                if int(reply.get("current_sweep_revision") or 0) != int(self.sweep_revision or 0):
+                    self.sync_requested = True
+            if reply.get("sweep_assignments"):
+                self._note_assignments(reply.get("sweep_assignments"))
+            if "calibration_assignments" in reply:
+                self._note_calibrations(reply.get("calibration_assignments"))
+            if isinstance(reply.get("calibration_status"), dict):
+                self._apply_calibration_status(reply.get("calibration_status"))
+            elif (self.calibration_job or {}).get("id") and str((self.calibration_job or {}).get("status") or "") in (
+                    "scanning", "submitting", "submitted"):
+                self._poll_calibration_status()
         self.publish_status()
 
     def _ws_loop(self):
@@ -1817,6 +2939,64 @@ class DistSession:
                     stored += 1
         return stored
 
+    def activity_text(self):
+        """One sentence for the Main tab: what this trainer is doing right now."""
+        if self.killed:
+            return ("Kill switch is latched. Clear it from the server or this PC, then press Resume. "
+                    "No tower will be placed until then.")
+        if self.connection == "pending_approval":
+            return "Waiting for the host to approve this trainer."
+        if self.connection == "auth_failed":
+            return "The server rejected this trainer's key. Restore the saved identity before starting again."
+        if self.connection in ("waiting", "disconnected", "stale_session") and not self.ready:
+            return "Connecting to the server. " + (self.block_reason or self.last_error or "No game has started.")
+        if self.connection == "syncing":
+            return "Syncing the server map, brain, and knowledge."
+        cal = self.calibration_job or {}
+        if str(cal.get("status") or "") in ("assigned", "scanning", "submitted", "submitting"):
+            phase = self.calibration_phase or "Awaiting prepared challenge"
+            return "Calibration %s. %s" % (cal.get("map_id") or self.map_id, phase)
+        if not self.play_enabled and self.connected:
+            job = self.sweep_job or {}
+            if str(job.get("status") or "") in ("assigned", "scanning", "submitted", "submitting"):
+                return "Connected to the server. A map sweep is assigned. Start training when the empty map is open."
+            if self.discover:
+                return "Connected to the server. This map is not published yet. Wait for a calibration assignment."
+            return "Connected to the server. Training is not running."
+        job = self.sweep_job or {}
+        job_status = str(job.get("status") or "")
+        if job_status in ("assigned", "scanning", "submitted", "submitting"):
+            detail = job.get("message") or job.get("reason") or ""
+            if self.in_game and job_status == "assigned":
+                return "A map sweep is assigned. It waits until this game ends. " + detail
+            if job_status == "scanning":
+                return "Scanning the assigned map. " + detail
+            if job_status in ("submitted", "submitting"):
+                return "Sweep submitted. Waiting for the host to publish or reject it."
+            return "A map sweep is assigned. Open the empty map, then scan it. " + detail
+        if self._needs_alignment() and self.alignment_status != "verified":
+            if self.alignment_status == "failed":
+                return "Alignment failed. Leave the empty map on screen and press Scan prepared challenge."
+            return "Calibrating this screen against the server map. Leave the empty map on screen."
+        if self.disabled_slots and not self.in_game:
+            ids = ", ".join(str(i) for i in self.disabled_slots)
+            return "Alignment verified, but %d slots are off on this screen: %s." % (len(self.disabled_slots), ids)
+        if self.block_reason and not self.ready:
+            return str(self.block_reason)
+        if self.paused:
+            if self.hud.get("task") == "kill cleared":
+                return "Kill cleared. Press Resume before the trainer will place a tower."
+            return "Paused. Press Resume to continue."
+        if self.in_game:
+            return "In a game. Round %s, %s lives, $%s." % (
+                self.hud.get("round") or 0, self.hud.get("lives") or 0, self.hud.get("money") or 0)
+        if self.connection == "offline_cache":
+            return "Server is offline. Using the last verified map and brain."
+        if self.ready:
+            return "Ready. The next game will use the server map and brain."
+        task = str(self.hud.get("task") or "")
+        return task or "Waiting to start."
+
     def publish_status(self):
         if self._closed:
             self.connection = "stopped"
@@ -1864,6 +3044,19 @@ class DistSession:
             "recent_commands": self.commands[-8:],
             "review": self.review,
             "fingerprint": self.fingerprint,
+            "map_revision": int(self.revision or 0),
+            "sweep_revision": int(self.sweep_revision or 0),
+            "alignment_status": self.alignment_status,
+            "alignment_rms": self._finite_rms(),
+            "disabled_slots": len(self.disabled_slots),
+            "disabled_slot_ids": list(self.disabled_slots),
+            "runtime_slots": [list(point) for point in self.runtime_slots],
+            "sweep_job": dict(self.sweep_job or {}),
+            "calibration_job": dict(self.calibration_job or {}),
+            "calibration_phase": self.calibration_phase,
+            "calibration_detail": self.calibration_detail,
+            "slot_count": self._n_slots(),
+            "activity": self.activity_text(),
             "distributed": True,
         }
         path = status_path(self.runs)
@@ -1878,6 +3071,7 @@ class DistSession:
         return payload
 
     def close(self):
+        self.calibration_cancel = True
         self._closed = True
         self._wake.set()
         trace.set_sink(None)

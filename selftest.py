@@ -896,7 +896,7 @@ class FakeGame:
         self.mouse = (0, 0)
         self.new_game()
 
-    def read_pops(self, tries=3, debug_dir=None):
+    def read_pops(self, tries=3, debug_dir=None, tower=None):
         self.pops_calls = getattr(self, "pops_calls", 0) + 1
         return 100 * self.pops_calls
 
@@ -1199,6 +1199,11 @@ def a_pop_counter_of_zero_is_a_reading():
     fr[y:y + h, cx - hw:cx + hw] = counter("276")
     box = fr[y:y + h, max(0, cx - hw):cx + hw]
     assert not lone_pop_zero(ocr, Game._blank_pop_icon(box))     # 276 must not be reported as 0
+    g = Game.__new__(Game)
+    g.cfg = cfg
+    assert g._pop_dx("bloonscrapper") == 60
+    assert g._pop_dx("engineer") == 0
+    assert g._pop_dx(None) == 0
 
 
 @test
@@ -1295,7 +1300,7 @@ def defeat_review_map_pops():
         def frame(self):
             return np.zeros((1080, 1920, 3), np.uint8)
 
-        def read_pops(self, tries=3, debug_dir=None):
+        def read_pops(self, tries=3, debug_dir=None, tower=None):
             assert self.view == "review", "pop counters can only be read inside Review Map"
             self.reads += 1
             return 50 * self.reads
@@ -3110,7 +3115,7 @@ def a_heli_is_not_offered_until_quad_darts_and_pursuit_are_covered():
     _, _, _, info = env.step(1 + heli)
     tw = env.model.towers[-1]
     assert info["event"] == "place_ok" and tw.tiers[0] == 2 and tw.tiers[1:] == [0, 0], tw.tiers
-    assert chased == [(2, 3)]
+    assert chased == [(2, 0)]
 
 
 @test

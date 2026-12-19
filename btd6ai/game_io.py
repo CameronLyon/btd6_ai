@@ -531,6 +531,8 @@ class Game:
         self.cfg = cfg
         self.tm = cfg["timing"]
         self.stop_check = stop_check or (lambda: False)
+        self.command_pump = None
+        self.hold_check = None
         self.screen = Screen()
         self.io = Inputs()
         self.ocr = OCR(cfg["ocr"])
@@ -566,6 +568,11 @@ class Game:
         while True:
             if self.stop_check():
                 raise UserStop()
+            if self.command_pump is not None:
+                self.command_pump()
+            if self.hold_check is not None and self.hold_check():
+                from .envbase import AutomationHeld
+                raise AutomationHeld()
             left = end - time.time()
             if left <= 0:
                 return
@@ -871,7 +878,20 @@ class Game:
         out[:, max(0, lo - 6): min(crop.shape[1], hi + 16)] = 0      # burst reaches ~14px past the red, digits start ~19
         return out
 
-    def read_pops(self, tries=3, debug_dir=None):
+    def _pop_dx(self, tower):
+        """Some panels, Bloonscrapper among them, print the pop count a little right of the usual centre."""
+        if not tower:
+            return 0
+        pc = self.cfg.get("pops") or {}
+        table = pc.get("tower_dx") or {}
+        if tower in table:
+            return int(table[tower])
+        for spec in self.cfg.get("towers") or []:
+            if spec.get("name") == tower:
+                return int(spec.get("pop_dx") or 0)
+        return 0
+
+    def read_pops(self, tries=3, debug_dir=None, tower=None):
         """Pop count of the tower whose info panel is open. None if there is no panel or the digits never settle.
         A counter that reads 0 is a real reading: the icon's leftover speck used to be cropped instead of the digit,
         and the wide picture does not read as a number, so those towers were left with no pop count."""
@@ -886,7 +906,7 @@ class Game:
             self.sleep(0.25)
         if side is None:
             return None
-        cx = pc[side + "_cx"]
+        cx = int(pc[side + "_cx"]) + self._pop_dx(tower)
         seen = Counter()
         for trim, n_tries in ((True, tries), (False, 2)):
             for i in range(n_tries):

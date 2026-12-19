@@ -76,6 +76,7 @@ class Client:
         self.max_attempts = int(max_attempts)
         self.auth_blocked = False
         self.invalid = False
+        self.session_id = ""
 
     def set_token(self, token):
         self.token = token or ""
@@ -99,6 +100,8 @@ class Client:
         hdrs = {"Accept": "application/json"}
         if self.token:
             hdrs["Authorization"] = "Bearer " + self.token
+        if self.session_id:
+            hdrs["X-Session-ID"] = self.session_id
         if headers:
             hdrs.update(headers)
         data = raw

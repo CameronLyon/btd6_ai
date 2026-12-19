@@ -115,6 +115,8 @@ def build_zip(metadata, actions, towers, pops, rewards, knowledge, result, diagn
         "device_id": metadata.get("device_id"),
         "map_id": metadata.get("map_id"),
         "map_revision": metadata.get("map_revision"),
+        "sweep_revision": metadata.get("sweep_revision"),
+        "alignment_verified": metadata.get("alignment_verified"),
         "fingerprint": metadata.get("fingerprint"),
         "mode": metadata.get("mode"),
         "hero": metadata.get("hero"),

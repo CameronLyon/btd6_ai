@@ -22,9 +22,50 @@ def _now():
     return datetime.now(timezone.utc)
 
 
+def _sweep_problem(body, row):
+    """Reject a candidate that does not match the published lattice. The mock does not publish it."""
+    if row is None:
+        return 404, "no map"
+    try:
+        geo = json.loads(row["geometry"].decode("utf-8"))
+    except (ValueError, UnicodeError, AttributeError):
+        return 422, "published geometry is unreadable"
+    nested = geo.get("geometry") if isinstance(geo.get("geometry"), dict) else geo
+    scan = nested.get("scan") or {}
+    land = scan.get("land_grid") or []
+    if body.get("reference_sha256") != nested.get("reference_sha256"):
+        return 409, "wrong reference hash"
+    if body.get("field") != nested.get("field"):
+        return 409, "field is not the published reference field"
+    if body.get("step_x") != scan.get("step_x") or body.get("step_y") != scan.get("step_y"):
+        return 409, "lattice step changed"
+    if body.get("water_scanned") is not True:
+        return 422, "water was not scanned"
+    got_land, got_water = body.get("land_grid"), body.get("water_grid")
+    if not land or not isinstance(got_land, list) or not isinstance(got_water, list):
+        return 422, "grid missing"
+    if len(got_land) != len(land) or len(got_water) != len(land) or any(len(row) != len(land[0]) for row in got_land + got_water):
+        return 422, "wrong shape"
+    if any(set(row) - set("01") for row in got_land + got_water):
+        return 422, "grid is not binary"
+    if any(a == b == "1" for ar, br in zip(got_land, got_water) for a, b in zip(ar, br)):
+        return 422, "land and water overlap"
+    slots = geo.get("slots") or []
+    field = nested.get("field") or [0, 0, 0, 0]
+    for slot in slots:
+        if not isinstance(slot, dict) or slot.get("xy") is None:
+            continue
+        col = int(round((float(slot["xy"][0]) - float(field[0])) / float(scan.get("step_x") or 1)))
+        row_i = int(round((float(slot["xy"][1]) - float(field[1])) / float(scan.get("step_y") or 1)))
+        mask = got_water if slot.get("kind") == "water" else got_land
+        if not (0 <= row_i < len(mask) and 0 <= col < len(mask[0]) and mask[row_i][col] == "1"):
+            return 409, "slot kind changed"
+    return None
+
+
 class Store:
     def __init__(self):
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()
         self.trainers = {}
         self.games = {}
         self.published = {}
@@ -48,6 +89,11 @@ class Store:
         self.register_error = None
         self.connect_error = None
         self.omit_session = False
+        self.sweeps = {}
+        self.references = {}
+        self.sweep_payloads = {}
+        self.calibrations = {}
+        self.calibration_payloads = {}
 
     def publish(self, body, model_bytes):
         key = (body["map_id"], body["fingerprint"])
@@ -68,6 +114,10 @@ class Store:
         }
         record["knowledge_sha256"] = sha256_bytes(record["knowledge"])
         record["geometry_sha256"] = sha256_bytes(record["geometry"])
+        geo = body.get("geometry") or {}
+        record["sweep_revision"] = int(body.get("sweep_revision") or geo.get("sweep_revision") or 0)
+        if body.get("reference_b64"):
+            self.references[body["map_id"]] = base64.b64decode(body["reference_b64"])
         self.published[key] = record
         return record
 
@@ -246,6 +296,12 @@ class MockServer:
         if method == "POST" and path == API + "/admin/publish":
             self._admin_publish(conn, req)
             return
+        if method == "POST" and path == API + "/admin/sweep":
+            self._admin_sweep(conn, req)
+            return
+        if method == "POST" and path == API + "/admin/calibration":
+            self._admin_calibration(conn, req)
+            return
         if method == "POST" and path == API + "/admin/command":
             self._admin_command(conn, req)
             return
@@ -294,8 +350,29 @@ class MockServer:
         if method == "GET" and path == API + "/knowledge/latest":
             self._artifact(conn, req, "knowledge")
             return
+        if method == "GET" and path.startswith(API + "/maps/") and path.endswith("/reference"):
+            self._reference(conn, req, path[len(API + "/maps/"):-len("/reference")])
+            return
         if method == "GET" and path.startswith(API + "/maps/"):
             self._artifact(conn, req, "geometry", path[len(API + "/maps/"):])
+            return
+        if method == "GET" and path == API + "/sweeps/assignments":
+            self._sweep_assignments(conn, trainer)
+            return
+        if method == "GET" and path.startswith(API + "/sweeps/"):
+            self._sweep_status(conn, trainer, path[len(API + "/sweeps/"):])
+            return
+        if method == "POST" and path.startswith(API + "/sweeps/"):
+            self._sweep_action(conn, req, trainer, path)
+            return
+        if method == "GET" and path == API + "/calibrations/assignments":
+            self._calibration_assignments(conn, trainer)
+            return
+        if method == "GET" and path.startswith(API + "/calibrations/"):
+            self._calibration_status(conn, trainer, path[len(API + "/calibrations/"):])
+            return
+        if method == "POST" and path.startswith(API + "/calibrations/"):
+            self._calibration_action(conn, req, trainer, path)
             return
         if method == "POST" and path == API + "/games/start":
             _send(conn, 200, {"ok": True, "accepted": True, "game_id": (_json_body(req) or {}).get("game_id")})
@@ -365,7 +442,11 @@ class MockServer:
         if self.store.omit_session:
             _send(conn, 200, {"hero": body.get("hero") or "", "map_revision": 1})
             return
-        published = self._match(body.get("map_id"), "")
+        map_id = body.get("map_id")
+        if map_id not in (None, "") and self._match(map_id, "") is None and str(map_id) != "skull_tweak":
+            _send(conn, 409, {"error": "Map not provisioned"})
+            return
+        published = self._match(map_id, "")
         session_id = str(uuid.uuid4())
         with self.store.lock:
             trainer["session_id"] = session_id
@@ -378,6 +459,7 @@ class MockServer:
             "hero": hero,
             "hero_locked": bool(hero),
             "map_revision": (published or {}).get("revision") or 0,
+            "sweep_revision": (published or {}).get("sweep_revision") or 0,
             "kill_latched": False,
             "fingerprint": body.get("fingerprint"),
         })
@@ -404,7 +486,23 @@ class MockServer:
         with self.store.lock:
             self.store.heartbeats[trainer["device_id"]] = {"at": utc_now(), "body": {k: v for k, v in body.items() if k != "trainer_token"}}
             pending = list(self.store.commands.get(trainer["device_id"]) or [])
-        _send(conn, 200, {"ok": True, "server_time": utc_now(), "kill": False, "pending_commands": pending})
+            published = self._match(body.get("map_id"), "")
+            sweep_rev = (published or {}).get("sweep_revision") or None
+            assignments = [dict(job) for job in self.store.sweeps.values()
+                           if job.get("device_id") == trainer["device_id"] and job.get("status") in ("assigned", "scanning")]
+            calibrations = [dict(job) for job in self.store.calibrations.values()
+                            if job.get("device_id") == trainer["device_id"] and job.get("status") in ("assigned", "scanning")]
+            status = None
+            job_id = str(body.get("calibration_job_id") or "")
+            if job_id:
+                row = self.store.calibrations.get(job_id)
+                if row and row.get("device_id") == trainer["device_id"]:
+                    status = dict(row)
+            elif calibrations:
+                status = dict(calibrations[0])
+        _send(conn, 200, {"ok": True, "server_time": utc_now(), "kill": False, "pending_commands": pending,
+                          "current_sweep_revision": sweep_rev, "sweep_assignments": assignments,
+                          "calibration_assignments": calibrations, "calibration_status": status})
 
     def _inventory(self, conn, req, trainer):
         body = _json_body(req) or {}
@@ -453,7 +551,7 @@ class MockServer:
                            "sha256": row["model_sha256"], "fingerprint": row["fingerprint"], "schema": "btd6ai-npz-1"})
             knowledge.append({"map_id": row["map_id"], "sha256": row["knowledge_sha256"], "fingerprint": row["fingerprint"]})
             geometry.append({"map_id": row["map_id"], "revision": row["revision"], "sha256": row["geometry_sha256"],
-                             "fingerprint": row["fingerprint"]})
+                             "fingerprint": row["fingerprint"], "sweep_revision": row.get("sweep_revision") or 0})
         _send(conn, 200, {"upload": upload, "models": models, "knowledge": knowledge, "geometry": geometry,
                           "already_stored": already, "conflicts": []})
 
@@ -523,7 +621,10 @@ class MockServer:
         ctype = "application/octet-stream"
         if kind == "geometry" and self.store.geometry_as_json:
             ctype = "application/json"
-        _send(conn, 200, blob, content_type=ctype, extra={"X-Sha256": digest, "X-Revision": str(row["revision"]), "X-Model-ID": row["model_id"]})
+        extra = {"X-Sha256": digest, "X-Revision": str(row["revision"]), "X-Model-ID": row["model_id"]}
+        if kind == "geometry" and row.get("sweep_revision"):
+            extra["X-Sweep-Revision"] = str(row["sweep_revision"])
+        _send(conn, 200, blob, content_type=ctype, extra=extra)
 
     def _upload(self, conn, req, trainer):
         game_id = req["headers"].get("x-game-id", "")
@@ -599,6 +700,266 @@ class MockServer:
             "training": "not_promised",
             "state": "queued" if row["review_state"] == "accepted" else row["review_state"],
         })
+
+    def _reference(self, conn, req, map_id):
+        with self.store.lock:
+            raw = self.store.references.get(map_id)
+        if not raw:
+            _send(conn, 404, {"error": "no reference"})
+            return
+        _send(conn, 200, raw, content_type="image/jpeg", extra={"X-Sha256": sha256_bytes(raw)})
+
+    def _sweep_assignments(self, conn, trainer):
+        with self.store.lock:
+            rows = [dict(job) for job in self.store.sweeps.values()
+                    if job.get("device_id") == trainer["device_id"] and job.get("status") in ("assigned", "scanning")]
+        _send(conn, 200, {"assignments": rows})
+
+    def _sweep_status(self, conn, trainer, job_id):
+        with self.store.lock:
+            job = self.store.sweeps.get(job_id)
+        if not job or job.get("device_id") != trainer["device_id"]:
+            _send(conn, 404, {"error": "unknown sweep"})
+            return
+        _send(conn, 200, dict(job))
+
+    def _sweep_action(self, conn, req, trainer, path):
+        parts = path[len(API + "/sweeps/"):].split("/")
+        if len(parts) != 2 or parts[1] not in ("claim", "submit", "fail"):
+            _send(conn, 404, {"error": "not found"})
+            return
+        job_id, action = parts
+        body = _json_body(req) or {}
+        with self.store.lock:
+            job = self.store.sweeps.get(job_id)
+            beat = (self.store.heartbeats.get(trainer["device_id"]) or {}).get("body") or {}
+            if not job:
+                _send(conn, 404, {"error": "unknown sweep"})
+                return
+            if job.get("device_id") != trainer["device_id"]:
+                _send(conn, 403, {"error": "wrong trainer"})
+                return
+            if action == "claim":
+                if beat.get("game_id") or beat.get("kill_latched"):
+                    _send(conn, 409, {"error": "trainer is not idle"})
+                    return
+                if job.get("status") not in ("assigned", "scanning"):
+                    _send(conn, 409, {"error": "sweep is not open"})
+                    return
+                job["status"] = "scanning"
+                _send(conn, 200, dict(job))
+                return
+            if action == "fail":
+                reason = str(body.get("reason") or "")
+                if len(reason.strip()) < 2:
+                    _send(conn, 422, {"error": "reason"})
+                    return
+                if job.get("status") == "failed":
+                    _send(conn, 200, dict(job))
+                    return
+                if job.get("status") not in ("assigned", "scanning"):
+                    _send(conn, 409, {"error": "sweep is no longer active"})
+                    return
+                job["status"] = "failed"
+                job["decision"] = reason
+                _send(conn, 200, dict(job))
+                return
+            digest = sha256_bytes(json.dumps(
+                {k: v for k, v in body.items() if k not in ("device_id", "session_id")},
+                sort_keys=True, separators=(",", ":")).encode("utf-8"))
+            if job.get("has_candidate"):
+                if self.store.sweep_payloads.get(job_id) != digest:
+                    _send(conn, 409, {"error": "sweep already has different data"})
+                    return
+                _send(conn, 200, dict(job))
+                return
+            if job.get("status") != "scanning":
+                _send(conn, 409, {"error": "claim the sweep first"})
+                return
+            problem = _sweep_problem(body, self._match(job.get("map_id"), ""))
+            if problem:
+                _send(conn, problem[0], {"error": problem[1]})
+                return
+            job["status"] = "submitted"
+            job["has_candidate"] = True
+            job["candidate"] = {k: v for k, v in body.items() if k not in ("device_id", "session_id")}
+            self.store.sweep_payloads[job_id] = digest
+            _send(conn, 200, dict(job))
+
+    def _calibration_assignments(self, conn, trainer):
+        with self.store.lock:
+            rows = [dict(job) for job in self.store.calibrations.values()
+                    if job.get("device_id") == trainer["device_id"] and job.get("status") in ("assigned", "scanning")]
+        _send(conn, 200, {"assignments": rows})
+
+    def _calibration_status(self, conn, trainer, job_id):
+        with self.store.lock:
+            job = self.store.calibrations.get(job_id)
+        if not job or job.get("device_id") != trainer["device_id"]:
+            _send(conn, 404, {"error": "unknown calibration"})
+            return
+        _send(conn, 200, dict(job))
+
+    def _calibration_action(self, conn, req, trainer, path):
+        parts = path[len(API + "/calibrations/"):].split("/")
+        if len(parts) != 2 or parts[1] not in ("claim", "submit", "fail"):
+            _send(conn, 404, {"error": "not found"})
+            return
+        job_id, action = parts
+        body = _json_body(req) or {}
+        with self.store.lock:
+            job = self.store.calibrations.get(job_id)
+            beat = (self.store.heartbeats.get(trainer["device_id"]) or {}).get("body") or {}
+            if not job:
+                _send(conn, 404, {"error": "unknown calibration"})
+                return
+            if job.get("device_id") != trainer["device_id"]:
+                _send(conn, 403, {"error": "wrong trainer"})
+                return
+            if action == "claim":
+                if body.get("prepared") is not True:
+                    _send(conn, 422, {"error": "prepared challenge was not confirmed"})
+                    return
+                if beat.get("game_id") or beat.get("kill_latched") or beat.get("paused"):
+                    _send(conn, 409, {"error": "trainer is not idle"})
+                    return
+                if job.get("status") not in ("assigned", "scanning"):
+                    _send(conn, 409, {"error": "calibration is not open"})
+                    return
+                job["status"] = "scanning"
+                _send(conn, 200, dict(job))
+                return
+            if action == "fail":
+                reason = str(body.get("reason") or "")
+                if len(reason.strip()) < 2:
+                    _send(conn, 422, {"error": "reason"})
+                    return
+                if job.get("status") == "failed":
+                    _send(conn, 200, dict(job))
+                    return
+                if job.get("status") not in ("assigned", "scanning"):
+                    _send(conn, 409, {"error": "calibration is no longer active"})
+                    return
+                job["status"] = "failed"
+                job["decision"] = reason
+                _send(conn, 200, dict(job))
+                return
+            digest = sha256_bytes(json.dumps(
+                {k: v for k, v in body.items() if k not in ("device_id", "session_id")},
+                sort_keys=True, separators=(",", ":")).encode("utf-8"))
+            if job.get("has_payload"):
+                if self.store.calibration_payloads.get(job_id) != digest:
+                    _send(conn, 409, {"error": "calibration already has different data"})
+                    return
+                _send(conn, 200, dict(job))
+                return
+            if job.get("status") != "scanning":
+                _send(conn, 409, {"error": "claim the calibration first"})
+                return
+            if body.get("slots") or body.get("canonical_slots"):
+                _send(conn, 422, {"error": "slot positions are not accepted"})
+                return
+            needed = ("prepared", "land_scanned", "water_scanned", "large_scanned", "track_complete", "alignment_verified")
+            if any(body.get(key) is not True for key in needed):
+                _send(conn, 422, {"error": "calibration is incomplete"})
+                return
+            if int(body.get("frames") or 0) < 10 or body.get("bloon_color") not in ("purple", "blue"):
+                _send(conn, 422, {"error": "track capture is incomplete"})
+                return
+            if body.get("round_end") not in ("victory", "wave_empty"):
+                _send(conn, 422, {"error": "wave has not ended"})
+                return
+            job["status"] = "submitted"
+            job["has_payload"] = True
+            job["payload"] = {k: v for k, v in body.items() if k not in ("device_id", "session_id")}
+            self.store.calibration_payloads[job_id] = digest
+            _send(conn, 200, dict(job))
+
+    def _admin_calibration(self, conn, req):
+        body = _json_body(req) or {}
+        action = str(body.get("action") or "")
+        with self.store.lock:
+            if action == "assign":
+                job_id = str(body.get("id") or uuid.uuid4())
+                job = {
+                    "id": job_id,
+                    "map_id": body.get("map_id") or "skull_tweak",
+                    "device_id": body.get("device_id"),
+                    "base_fingerprint": body.get("base_fingerprint"),
+                    "base_revision": int(body.get("base_revision") or 0),
+                    "status": "assigned",
+                    "weights": body.get("weights") or {"proximity": 35, "coverage": 30, "dispersion": 25, "clearance": 10},
+                    "slot_count": 64,
+                    "reason": body.get("reason") or "test calibration",
+                    "has_payload": False,
+                }
+                self.store.calibrations[job_id] = job
+                _send(conn, 200, dict(job))
+                return
+            job = self.store.calibrations.get(str(body.get("id") or ""))
+            if not job:
+                _send(conn, 404, {"error": "unknown calibration"})
+                return
+            if action in ("reject", "cancel"):
+                job["status"] = "rejected" if action == "reject" else "cancelled"
+                job["decision"] = body.get("reason") or action
+                _send(conn, 200, dict(job))
+                return
+            if action == "publish":
+                job["status"] = "published"
+                _send(conn, 200, dict(job))
+                return
+        _send(conn, 400, {"error": "unknown calibration action"})
+
+    def _admin_sweep(self, conn, req):
+        body = _json_body(req) or {}
+        action = str(body.get("action") or "")
+        with self.store.lock:
+            if action == "assign":
+                job_id = str(body.get("id") or uuid.uuid4())
+                job = {
+                    "id": job_id,
+                    "map_id": body.get("map_id") or "skull_tweak",
+                    "device_id": body.get("device_id"),
+                    "base_revision": int(body.get("base_revision") or 1),
+                    "status": "assigned",
+                    "reason": body.get("reason") or "test assignment",
+                    "has_candidate": False,
+                }
+                self.store.sweeps[job_id] = job
+                _send(conn, 200, dict(job))
+                return
+            job = self.store.sweeps.get(str(body.get("id") or ""))
+            if not job:
+                _send(conn, 404, {"error": "unknown sweep"})
+                return
+            if action == "reject":
+                job["status"] = "rejected"
+                job["decision"] = body.get("reason") or "rejected"
+                _send(conn, 200, dict(job))
+                return
+            if action == "publish":
+                row = self._match(job.get("map_id"), "")
+                candidate = job.get("candidate") or {}
+                if row is None or not candidate:
+                    _send(conn, 409, {"error": "nothing to publish"})
+                    return
+                geo = json.loads(row["geometry"].decode("utf-8"))
+                nested = geo.get("geometry") if isinstance(geo.get("geometry"), dict) else geo
+                scan = nested.setdefault("scan", {})
+                scan["land_grid"] = candidate.get("land_grid")
+                scan["water_grid"] = candidate.get("water_grid")
+                rev = int(row.get("sweep_revision") or 1) + 1
+                geo["sweep_revision"] = rev
+                nested["sweep_revision"] = rev
+                row["geometry"] = json.dumps(geo, sort_keys=True).encode("utf-8")
+                row["geometry_sha256"] = sha256_bytes(row["geometry"])
+                row["sweep_revision"] = rev
+                job["status"] = "published"
+                job["published_revision"] = rev
+                _send(conn, 200, {"job": dict(job), "sweep_revision": rev})
+                return
+        _send(conn, 400, {"error": "unknown sweep action"})
 
     def _admin_publish(self, conn, req):
         body = _json_body(req)

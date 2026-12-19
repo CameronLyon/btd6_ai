@@ -18,6 +18,10 @@ class UserStop(Exception):
     """User pressed the stop hotkey."""
 
 
+class AutomationHeld(Exception):
+    """A server stop or kill arrived while the bot was in the middle of an action."""
+
+
 class BaseEnv:
     hero_slot = None                    # (set again by reset(); the defaults keep a never-reset env safe to read)
     hero_placed_round = None

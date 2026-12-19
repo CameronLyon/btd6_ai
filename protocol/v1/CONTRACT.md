@@ -22,9 +22,9 @@ Measured on this machine after the hero is applied to `config.json` (Skull Tweak
 | --- | --- |
 | Inputs | 392 = 7 + 5×28 + 28 targeting + 9 threats + 16×13 board |
 | Hidden | 128, 128 |
-| Outputs | 1038 = 2 + 4×28 + 28 targeting + 28×32 slot buys |
+| Outputs | 1038 = 2 + 4×28 + 28 targeting + 28×32 slot buys, or 1934 after a published 64-slot layout |
 | Towers | 28, hero last |
-| Slots | 32, ordered by index 0..31 |
+| Slots | 32 until a full calibration is approved, then 64, ordered by index |
 | Board | 16 records × 13 features |
 | Threats | 9: Camo, Lead, Purple, Ceramic, MOAB, BFB, ZOMG, DDT, BAD |
 | Discount | gamma 0.98, N-step 8 |
@@ -113,12 +113,13 @@ Retries: timeouts and 5xx use jittered backoff capped at 30 seconds, up to 6 att
 
 ## Commands
 
-Actions: `stop`, `resume`, `skip_round`, `kill`, `sync`, `exploration`. Anything else is rejected.
+Actions: `stop`, `resume`, `skip_round`, `kill`, `clear_kill`, `sync`, `exploration`. Anything else is rejected.
 
 - `stop` cancels a queued click, releases keys, and pauses automation. The game itself may keep running.
 - `resume` rechecks focus, map, and calibration. It is rejected while a kill latch is set or alignment fails.
 - `skip_round` presses start-round once through the normal action-0 path, and only when the game state is idle. It does not fast-forward, skip a wave, or toggle speed. An uncertain screen reports no action.
-- `kill` releases inputs, cancels pending work, and writes `runs/_distributed/kill.latch`. The latch survives reconnects and restarts. The interrupted game is preserved and uploaded as `abort`, not `defeat`. Resume does not clear it. Only a command with `source: local` from this PC's window may clear it. After a clear, automation stays paused until Resume.
+- `kill` releases inputs, cancels pending work, and writes `runs/_distributed/kill.latch`. The latch survives reconnects and restarts. The interrupted game is preserved and uploaded as `abort`, not `defeat`. Resume, stop, and sync do not clear it.
+- `clear_kill` is accepted from the server or from this PC. It persists the pause, then removes the latch. Automation stays paused until Resume. The same session, device, expiry, and duplicate checks apply as for the other remote actions.
 - `sync` runs a full inventory exchange. During a game the new model is staged and activated at the next game. Local history is not cleared.
 - `exploration` takes `params.percent`, a finite number from 0 to 100 inclusive. It applies at the next decision and is recorded on the action sequence.
 
@@ -137,3 +138,7 @@ Duplicates of the same action id are ignored. An `expires_at` in the past is `ti
 7. Upload every pending journal, including other maps.
 
 Offline with `allow_offline_cache` and a verified cache: play continues on that cache. No cache: the client waits. It never starts a connected game from a random or standalone brain.
+
+## Full calibration and 64 slots
+
+An unprovisioned map connects with `map_id` omitted. Heartbeat `calibration_assignments` or `GET /api/v1/calibrations/assignments` names the job. One local Scan aligns this screen from an actual game frame, then claims with `POST /api/v1/calibrations/{id}/claim` and `{prepared: true}`. Alignment is not a separate prerequisite. Heartbeat may include `calibration_job_id`, `calibration_phase`, and `calibration_detail` while idle. A real game keeps its own `game_id` and `map_id` and does not report an active calibration. The heartbeat reply `calibration_status` is the owned job, including submitted and terminal states. Submit sends terrain grids on the published lattice, a track centerline, and the prepared-wave record. The trainer may probe a coarser 1.5x lattice and expand those samples before submit. Track capture waits 20 seconds after start, then uses 10 screenshots. The trainer does not submit slot coordinates. After approval, runtime actions use `spec.slots` in id order. A 64-slot brain has 1934 outputs and the same 392 inputs.

@@ -23,12 +23,12 @@ import time
 
 import numpy as np
 
-from btd6ai.buildmodel import Knowledge
+from btd6ai.buildmodel import BuildModel, Knowledge
 from btd6ai.config import deep_merge, load_config
 from btd6ai import brains, livefeed
 from btd6ai.dqn import (DQNAgent, Replay, expand_brain, widen_for_slots, widen_for_targets, widen_for_threats,
                         widen_replay_for_slots, widen_replay_for_targets, widen_replay_for_threats)
-from btd6ai.envbase import GameStateError, UserStop
+from btd6ai.envbase import AutomationHeld, GameStateError, UserStop
 from btd6ai import failsafe, savingnote, winutil
 
 CSV_FIELDS = ["episode", "wallclock", "seconds", "steps", "rounds_done", "status", "ret", "lives",
@@ -715,6 +715,7 @@ def train_session(args, cfg, stop, deadline, stage, completed=()):
         from btd6ai.dist.session import DistSession
         session = DistSession(args, cfg, stop, log, run_dir)
         session.bootstrap()
+        session.adopt_published_layout(cfg)
         log.info("Distributed mode (%s). This PC will not train or overwrite a local brain. %s",
                  session.connection, session.block_reason or "server cache is the brain")
     rng = np.random.default_rng(args.seed)
@@ -845,6 +846,10 @@ def train_session(args, cfg, stop, deadline, stage, completed=()):
     if distributed:
         agent.distributed = True
         session.attach(agent, env)
+        game = getattr(env, "game", None)
+        if game is not None:
+            game.command_pump = lambda: session.pump(env, agent)
+            game.hold_check = session.automation_held
     else:
         reconcile_trained_hero(agent, env.model, knowledge, log)
     if args.fresh and os.path.exists(csv_path):
@@ -922,8 +927,25 @@ def train_session(args, cfg, stop, deadline, stage, completed=()):
                 _shared_tick(syncer, pool, agent, root, log, notes)
             if session is not None:
                 session.poll(env, agent)
+                if session.layout_mismatch(env):
+                    session.adopt_published_layout(cfg)
+                    env.model = BuildModel(cfg, knowledge, rng)
+                    env.n_actions = env.model.n_actions
+                    env.obs_dim = env.model.obs_dim
+                    agent = DQNAgent(env.obs_dim, env.n_actions, cfg["agent"], rng)
+                    agent.distributed = True
+                    agent.attach_visits(knowledge)
+                    env.visits = agent.visits
+                    if getattr(env.model, "slot_pick", False):
+                        agent.slot_block = (env.model.SLOT0, env.model.T, env.model.n_slots)
+                    log.info("Rebuilt the brain for %d published slots and %d actions.",
+                             env.model.n_slots, env.n_actions)
+                    session.attach(agent, env)
                 if session.killed:
-                    session.hud["task"] = "killed"
+                    message = session.activity_text()
+                    if session.hud.get("task") != message:
+                        log.info("%s", message)
+                    session.hud["task"] = message
                     session.publish_status()
                     if stop.wait(0.5):
                         break
@@ -957,11 +979,14 @@ def train_session(args, cfg, stop, deadline, stage, completed=()):
                 break
             t0 = time.time()
             try:
-                if not args.sim:
+                if not args.sim and not distributed:
                     from btd6ai.slotscan import ensure_zone_scan
                     ensure_zone_scan(env, stop)
                 res = run_episode(env, agent, cfg, stop, verbose=not args.sim, session=session)
                 errors = 0
+            except AutomationHeld:
+                log.info("Server hold arrived during an action. Placement stopped.")
+                continue
             except UserStop:
                 stop_reason = "stopped by user (F10)"
                 savingnote.NOTE.say("Bot stopped.")
