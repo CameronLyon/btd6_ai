@@ -250,7 +250,9 @@ def is_main_menu(frame):
 def cog_position(frame):
     """Where the blue settings cog of the in-game HUD is, or None. It sits at the top right, but slides left to
     COG_ALT while a tower's upgrade panel is open, and it is hidden while a tower is glued to the cursor. It is on no
-    menu screen, and the pause menu dims it."""
+    menu screen, and the pause menu dims it.
+
+    The click itself is converted from this reference point to the live screen size."""
     ref = to_ref(frame)
     for pos in (COG_BTN, COG_ALT):
         if _match(ref, "cog.png", pos[0], pos[1], 40) >= 0.7:

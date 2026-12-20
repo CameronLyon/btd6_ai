@@ -10,7 +10,8 @@ from . import actions
 from . import prices as price_table
 from . import trackscan
 from .envbase import AutomationHeld, BaseEnv, GameStateError
-from .game_io import Game, save_debug_image
+from .game_io import Game, Screen, save_debug_image
+from .hudmap import adapt_cfg_to_screen, screen_scale
 
 log = logging.getLogger("env")
 
@@ -19,6 +20,13 @@ TAKE_AIM_SECS = 15.0     # how long Desperado's Take Aim buff lasts on the tower
 
 class RealEnv(BaseEnv):
     def __init__(self, cfg, knowledge, rng, stop_check=None, calib_dir="calibration"):
+        # Tests swap in a fake Game. Those configs are already in the pixels the fake screen uses.
+        if getattr(Game, "__name__", "") == "Game":
+            screen = Screen()
+            try:
+                adapt_cfg_to_screen(cfg, screen.w, screen.h)
+            finally:
+                screen.close()
         super().__init__(cfg, knowledge, rng)
         if (cfg.get("upgrade_prices") or {}).get("table", True):
             self.model.enable_price_table()
@@ -210,13 +218,21 @@ class RealEnv(BaseEnv):
         if hero is not None and hero != slot:
             others.append(self._point(hero))
         known = self.k.click_dy.get(self._click_key(slot))
-        order = ([known] if known is not None else []) + [d for d in self.CLICK_DYS if d != known]
+        sy = screen_scale(getattr(self, "cfg", None) or {})[1]
+        dys = tuple(int(round(d * sy)) for d in self.CLICK_DYS)
+        known_live = None if known is None else int(round(known * sy)) if abs(known) > 0 else 0
+        # Remembered offsets were stored in this screen's pixels after the first successful click.
+        if known is not None and known not in self.CLICK_DYS:
+            known_live = known
+        order = ([known_live] if known_live is not None else []) + [d for d in dys if d != known_live]
+        body = max(1, int(round(self.BODY_PX * sy)))
+        near = max(1, int(round(14 * sy)))
         spots = []
         for dy in order:
             cx, cy = x, y + dy
             if dy != 0:
-                own = abs(dy + self.BODY_PX)
-                if any(math.hypot(cx - ox, cy - (oy - self.BODY_PX)) < own + 14 for ox, oy in others):
+                own = abs(dy + body)
+                if any(math.hypot(cx - ox, cy - (oy - body)) < own + near for ox, oy in others):
                     continue
             spots.append((dy, cx, cy))
         return spots
@@ -628,6 +644,11 @@ class RealEnv(BaseEnv):
     # Where to click on a tower space (see campaign.SPACE_SIGNS): the nominal spot was measured off a screenshot, so a refused click
     # on a space that must be open is retried a little to each side, and the offset that worked is remembered per space.
     SPACE_RETRY_OFFSETS = ((0, 0), (0, 14), (0, -14), (16, 0), (-16, 0), (0, 28))
+
+    def _space_retry_offsets(self):
+        sx, sy = screen_scale(getattr(self, "cfg", None) or {})
+        offsets = getattr(self, "SPACE_RETRY_OFFSETS", RealEnv.SPACE_RETRY_OFFSETS)
+        return tuple((int(round(dx * sx)), int(round(dy * sy))) for dx, dy in offsets)
     PLACE_NEAR_TRIES = 30          # a refused placement keeps trying the nearest valid cells until this many clicks
 
     def _offsets_for(self, slot):
@@ -639,7 +660,11 @@ class RealEnv(BaseEnv):
         offs = [tuple(saved)] if saved else []
         if m.hud_rounds_done() < gate:
             return offs or [(0, 0)]               # its tree may not have fallen yet: one try, no hunting around
-        return offs + [o for o in self.SPACE_RETRY_OFFSETS if o not in offs]
+        if hasattr(self, "_space_retry_offsets"):
+            retry = self._space_retry_offsets()
+        else:
+            retry = getattr(self, "SPACE_RETRY_OFFSETS", ())
+        return offs + [o for o in retry if o not in offs]
 
     def _may_hunt(self, slot):
         """A closed tower space is one click only. An open space, and every ordinary slot, may look nearby."""
@@ -841,7 +866,8 @@ class RealEnv(BaseEnv):
                 # The ghost is gone (a refused click leaves it on the cursor) but the panel did not show in time. Seen on One Two
                 # Tree: the free first Glue Gunner went onto a tower space, was logged as a failed buy and never recorded, and the
                 # bot then tried to buy onto the occupied space. Click the tower itself: a panel that opens means it is there.
-                for dy in (-42, -22, 0):
+                sy = screen_scale(getattr(self, "cfg", None) or {})[1]
+                for dy in (int(round(-42 * sy)), int(round(-22 * sy)), 0):
                     g.click(x, y + dy)
                     if g.wait_panel(0.8) is not None:
                         ok = True

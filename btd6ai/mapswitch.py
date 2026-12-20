@@ -39,9 +39,10 @@ def load_config(path):
 
 
 def save_config(path, cfg):
+    from .hudmap import for_disk
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(cfg, f, indent=2)
+        json.dump(for_disk(cfg), f, indent=2)
         f.write("\n")
     os.replace(tmp, path)
 

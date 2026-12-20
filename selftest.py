@@ -6194,6 +6194,60 @@ def the_score_is_rounds_lives_and_the_result_and_duds_are_constraints():
     assert m.apply_target_reading(tw, "Last") is None
 
 
+@test
+def btd6_layout_buckets_match_the_game_cutovers():
+    from btd6ai.hudmap import aspect_bucket
+    assert aspect_bucket(2880, 1800) == "16:10"
+    assert aspect_bucket(1920, 1200) == "16:10"
+    assert aspect_bucket(1920, 1080) == "16:9"
+    assert aspect_bucket(1920, 1280) == "4:3"          # 1.50 is under BTD6's 1.545 cutoff
+
+
+@test
+def a_settings_click_moves_with_the_screen_size():
+    """The saved gear click is a 2880x1800 pixel. On 1920x1280 that x is off the screen until it is converted."""
+    from btd6ai.hudmap import adapt_cfg_to_screen, for_disk
+    cfg = {
+        "screen": {"w": 2880, "h": 1800},
+        "regions": {"money": [568, 105, 130, 50]},
+        "anchors": {"play_idle": {"rect": [2693, 1543, 165, 165], "file": "play_idle.png"}},
+        "slots": [[1460, 197]],
+        "safe_click": [1100, 1137],
+        "never_click": [[1870, 1220, 250, 250]],
+        "reset": {"restart": [{"type": "click", "x": 2385, "y": 134, "wait": 1.2}]},
+        "pops": {"y": 190, "h": 48, "left_cx": 340, "right_cx": 2124, "half_w": 150,
+                 "bar_y": 115, "bar_h": 75, "safe_x": [450, 2300], "safe_y": [280, 1550]},
+        "upgrade_prices": {"rows": [923, 1171, 1421], "dx": 183, "half_w": 80, "half_h": 24},
+        "towers": [{"name": "bloonscrapper", "pop_dx": 60}],
+        "episode": {"neighbor_px": 160},
+    }
+    same = adapt_cfg_to_screen(cfg, 2880, 1800)
+    assert same is False and cfg["reset"]["restart"][0]["x"] == 2385
+    assert adapt_cfg_to_screen(cfg, 1920, 1280) is True
+    gear = cfg["reset"]["restart"][0]
+    assert gear["x"] == int(round(2385 * 1920 / 2880.0))
+    assert gear["y"] == int(round(134 * 1280 / 1800.0))
+    assert 0 <= gear["x"] < 1920 and 0 <= gear["y"] < 1280
+    assert cfg["screen"] == {"w": 1920, "h": 1280}
+    assert cfg["regions"]["money"][0] + cfg["regions"]["money"][2] <= 1920
+    assert cfg["slots"][0][0] < 1920 and cfg["pops"]["right_cx"] < 1920
+    assert cfg["towers"][0]["pop_dx"] == int(round(60 * 1920 / 2880.0))
+    assert adapt_cfg_to_screen(cfg, 1920, 1280) is False          # already on this screen
+    disk = for_disk(cfg)
+    assert disk["screen"] == {"w": 2880, "h": 1800}
+    assert disk["reset"]["restart"][0]["x"] == 2385
+    assert disk["reset"]["restart"][0]["y"] == 134
+    assert "screen_calibrated" not in disk and "_hud_live" not in disk
+    # 1920x1200 is the same 16:10 layout, scaled evenly
+    wide = {
+        "screen": {"w": 2880, "h": 1800},
+        "reset": {"restart": [{"type": "click", "x": 2385, "y": 134}]},
+        "slots": [[1460, 197]],
+    }
+    adapt_cfg_to_screen(wide, 1920, 1200)
+    assert wide["reset"]["restart"][0] == {"type": "click", "x": 1590, "y": 89}
+
+
 if __name__ == "__main__":
     print(f"\n{len(PASSED)} passed, {len(FAILED)} failed")
     sys.exit(1 if FAILED else 0)

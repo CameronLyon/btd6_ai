@@ -1,1 +1,6 @@
-Bot stopped.
+WANTS:
+   buy a new Tack Shooter on slot 4
+   costs $280 | bank $139 | $141 short (a guess, not saving)
+   trial tower: Heli Pilot - due by round 20
+
+round 4 | game 1 | 15:53:41

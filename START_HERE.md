@@ -72,5 +72,6 @@ python selftest.py                       # no game needed; about 160 checks
 python train.py --sim --episodes 200     # trains on the fake game, writes to runs/
 ```
 
-Playing the real game needs Windows, BTD6 at a fixed resolution on the primary monitor, and the calibration
-in `calibrate.py` / `config.json` (those coordinates are for the author's screen).
+Playing the real game needs Windows and BTD6 on the primary monitor. Clicks recorded in `config.json`
+are converted from the calibration screen to the screen the game is on now. Map spots are still aligned
+from the empty map, because BTD6 places the map separately from the HUD.

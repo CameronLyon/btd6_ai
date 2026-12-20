@@ -18,6 +18,7 @@ import numpy as np
 
 from . import actions
 from .envbase import GameStateError, UserStop
+from .hudmap import adapt_cfg_to_screen, screen_scale
 
 log = logging.getLogger("game")
 
@@ -306,6 +307,13 @@ def _clearance(grid, pts, chunk=400):
 CLICKOFF_CLEARANCE = 80
 
 
+def _live_px(cfg, px, axis="avg"):
+    """A distance measured on the calibration screen, in this screen's pixels."""
+    sx, sy = screen_scale(cfg)
+    scale = sx if axis == "x" else sy if axis == "y" else (sx + sy) / 2.0
+    return max(1, int(round(float(px) * scale)))
+
+
 def compute_safe_points(cfg, n=3):
     """Empty-ground spots to click so a selected tower's info panel closes.
 
@@ -316,17 +324,18 @@ def compute_safe_points(cfg, n=3):
     pc = cfg.get("pops") or {}
     x0, x1 = pc.get("safe_x", [480, 1215])
     y0, y1 = pc.get("safe_y", [130, 990])
-    inset = 60                                  # stay off the band's edges: the panels start right beside them
+    inset = _live_px(cfg, 60)                   # stay off the band's edges: the panels start right beside them
+    step = _live_px(cfg, 15)
     gx0, gx1, gy0, gy1 = int(x0) + inset, int(x1) - inset, int(y0) + inset, int(y1) - inset
     slots = np.array(cfg.get("slots") or [], dtype=float).reshape(-1, 2)
     cells = placeable_cells(cfg)
-    grid = np.array([(x, y) for x in range(gx0, gx1 + 1, 15) for y in range(gy0, gy1 + 1, 15)], dtype=float)
+    grid = np.array([(x, y) for x in range(gx0, gx1 + 1, step) for y in range(gy0, gy1 + 1, step)], dtype=float)
     d = np.minimum(_clearance(grid, slots), _clearance(grid, cells))
     pts = []
     sc = cfg.get("safe_click")
     if sc and x0 <= sc[0] <= x1 and y0 <= sc[1] <= y1:
         near = float(min(_clearance(np.array([sc], float), slots)[0], _clearance(np.array([sc], float), cells)[0]))
-        if near >= CLICKOFF_CLEARANCE or (cells is None and not len(slots)):
+        if near >= _live_px(cfg, CLICKOFF_CLEARANCE) or (cells is None and not len(slots)):
             pts.append((int(sc[0]), int(sc[1])))
     while len(pts) < n:
         score = d.copy()
@@ -501,7 +510,8 @@ def targeting_from_frame(frame, cfg, ocr):
         cx = int(pc.get(name + "_cx", 0))
         if cx <= 0:
             continue
-        patch = frame[max(0, y0b): min(H, y1b), max(0, cx - 140): min(W, cx + 140)]
+        half = _live_px(cfg, 140, "x")
+        patch = frame[max(0, y0b): min(H, y1b), max(0, cx - half): min(W, cx + half)]
         if patch.size == 0:
             continue
         b, g, r = patch[..., 0].astype(int), patch[..., 1].astype(int), patch[..., 2].astype(int)
@@ -534,9 +544,11 @@ class Game:
         self.command_pump = None
         self.hold_check = None
         self.screen = Screen()
+        adapt_cfg_to_screen(cfg, self.screen.w, self.screen.h)
         self.io = Inputs()
         self.ocr = OCR(cfg["ocr"])
         self.anchors = load_anchors(cfg, calib_dir)
+        self._fit_anchors()
         self._defeat_restart = cv2.imread(os.path.join(calib_dir, "defeat_restart.png"))
         self.max_round = cfg["game"]["max_round"]
         self._check_setup()
@@ -554,9 +566,8 @@ class Game:
             problems.append("no tower slots recorded")
         if not self.cfg["safe_click"]:
             problems.append("no safe_click spot recorded")
-        if (self.screen.w, self.screen.h) != (self.cfg["screen"]["w"], self.cfg["screen"]["h"]):
-            problems.append(f"screen is {self.screen.w}x{self.screen.h} but calibration was done at "
-                            f"{self.cfg['screen']['w']}x{self.cfg['screen']['h']}")
+        if self.screen.w <= 0 or self.screen.h <= 0:
+            problems.append("the screen size could not be read")
         if problems:
             raise GameStateError("Setup incomplete: " + "; ".join(problems) + ". Run calibrate.py.")
         if "defeat" not in self.anchors and self._defeat_restart is None:
@@ -591,6 +602,19 @@ class Game:
             if rx <= x <= rx + rw and ry <= y <= ry + rh:
                 return True
         return False
+
+    def _fit_anchors(self):
+        """Anchor pictures were captured on the calibration screen. Shrink or grow them with the live screen."""
+        sx, sy = screen_scale(self.cfg)
+        if abs(sx - 1.0) < 1e-6 and abs(sy - 1.0) < 1e-6:
+            return
+        interp = cv2.INTER_AREA if sx < 1.0 or sy < 1.0 else cv2.INTER_LINEAR
+        for anchor in self.anchors.values():
+            th, tw = anchor.template.shape[:2]
+            nw, nh = max(1, int(round(tw * sx))), max(1, int(round(th * sy)))
+            if (nw, nh) != (tw, th):
+                anchor.template = cv2.resize(anchor.template, (nw, nh), interpolation=interp)
+            anchor.pad = max(4, int(round(anchor.pad * (sx + sy) / 2.0)))
 
     def click(self, x=None, y=None, button="left"):
         # Safety net for every click: while the Defeat screen is up, nothing may touch its 'Retry Last Round' button.
@@ -664,10 +688,11 @@ class Game:
         hsv = cv2.cvtColor(win, cv2.COLOR_BGR2HSV)
         green = cv2.inRange(hsv, (40, 90, 90), (95, 255, 255))
         yellow = cv2.inRange(hsv, (10, 120, 140), (35, 255, 255))
+        scale = screen_scale(self.cfg)[0]
         def wide_button(w, h):
             # The dialog's Cancel and Restart are wide and short. The round Restart icon on the
             # Defeat row is square, so it must not count as Cancel.
-            return w >= 280 and 50 <= h <= 180 and w > h * 1.6
+            return w >= 280 * scale and 50 * scale <= h <= 180 * scale and w > h * 1.6
 
         greens, yellows = [], []
         for c in cv2.findContours(green, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]:
@@ -681,7 +706,7 @@ class Game:
         for gx, gy, gw, gh in greens:
             gcy = gy + gh / 2.0
             for yx, yy, yw, yh in yellows:
-                if yx + yw < gx + 40 and abs((yy + yh / 2.0) - gcy) < 80:
+                if yx + yw < gx + 40 * scale and abs((yy + yh / 2.0) - gcy) < 80 * scale:
                     pt = (int(x0 + gx + gw / 2), int(y0 + gy + gh / 2))
                     if not self._in_never_click(pt[0], pt[1]):
                         return pt
@@ -711,7 +736,7 @@ class Game:
             self._reward_logged = True
             log.info("a reward splash is on screen (Insta Monkey / Level up / ...) - clicking through it")
         with actions.doing("dismiss reward"):
-            self.click(960, 540)
+            self.click(self.screen.w // 2, self.screen.h // 2)
         self.sleep(1.2)
 
     def placing_calibrated(self):
@@ -745,11 +770,12 @@ class Game:
         if rect is None:
             return None
         if region_name == "money":      # digits only (no $ sign); widen so 4-5 digit amounts aren't clipped
-            rect = [rect[0], rect[1], min(rect[2] + 120, self.screen.w - rect[0]), rect[3]]
+            rect = [rect[0], rect[1], min(rect[2] + _live_px(self.cfg, 120, "x"), self.screen.w - rect[0]), rect[3]]
         elif region_name == "round":
             # The counter is right-aligned: '6/100' (Impoppable, CHIMPS) or '12/60' is a character or two wider than the
             # '3/80' the box was calibrated on and its left end falls outside it (seen live: the box held only '/100').
-            rect = [max(0, rect[0] - 70), rect[1], rect[2] + 70, rect[3]]
+            extra = _live_px(self.cfg, 70, "x")
+            rect = [max(0, rect[0] - extra), rect[1], rect[2] + extra, rect[3]]
         seen = Counter()
         over = Counter()        # votes that were thrown away for being above the ceiling (read_money may still accept them)
         self.last_over = None
@@ -765,7 +791,7 @@ class Game:
         # counter' six times and the trainer quit); with the whole '$' it reads '1' on the fixed-threshold look and '0' on Otsu,
         # and the dead-heat rule below settles it for the fixed-threshold '1'.
         if region_name == "money":
-            plan = [(True, tries, 0), (False, 2, 0), (True, 3, self.MONEY_LEFT_EXT)]
+            plan = [(True, tries, 0), (False, 2, 0), (True, 3, _live_px(self.cfg, self.MONEY_LEFT_EXT, "x"))]
         elif region_name == "lives":
             plan = [(True, tries, 0)]
         else:
@@ -840,7 +866,8 @@ class Game:
         tan = np.array(self.TAN_BAR, dtype=int)
         for name in ("left", "right"):
             cx = pc[name + "_cx"]
-            patch = frame[y0:y1, max(0, cx - 140): cx + 140].astype(int)
+            half = _live_px(self.cfg, 140, "x")
+            patch = frame[y0:y1, max(0, cx - half): cx + half].astype(int)
             if patch.size == 0:
                 continue
             b, g, r = patch[..., 0], patch[..., 1], patch[..., 2]
@@ -982,7 +1009,7 @@ class Game:
         if n >= limit or not rect:
             return
         self._dumped = n + 1
-        rect = [rect[0], rect[1], min(rect[2] + 120, self.screen.w - rect[0]), rect[3]]
+        rect = [rect[0], rect[1], min(rect[2] + _live_px(self.cfg, 120, "x"), self.screen.w - rect[0]), rect[3]]
         img = self.screen.grab(rect)
         texts = [self.ocr.text(v) for v in self.ocr.variants(trim_to_text(img))]
         if n == 0:
@@ -998,7 +1025,7 @@ class Game:
             if n < 2:
                 try:
                     rect = self.cfg["regions"]["money"]
-                    rect = [rect[0], rect[1], min(rect[2] + 120, self.screen.w - rect[0]), rect[3]]
+                    rect = [rect[0], rect[1], min(rect[2] + _live_px(self.cfg, 120, "x"), self.screen.w - rect[0]), rect[3]]
                     save_debug_image("money_unreadable_%d.png" % n, self.screen.grab(rect), keep_prefix="money_unreadable_", keep=4)
                     save_debug_image("money_unreadable_%d_full.png" % n, self.frame(), keep_prefix="money_unreadable_", keep=4)
                 except Exception:
@@ -1106,7 +1133,7 @@ class Game:
         if pts and getattr(self, "_safe_known", False):
             return pts[0]
         w = int(getattr(getattr(self, "screen", None), "w", 0) or (self.cfg.get("screen") or {}).get("w") or 2880)
-        return (w // 2, 80)
+        return (w // 2, _live_px(self.cfg, 80, "y"))
 
     def deselect(self):
         """Click the top-center grass so the upgrade panel closes without buying anything."""
@@ -1310,7 +1337,9 @@ class Game:
         if not greens or not cyans:
             return None
         gx, gy = max(greens, key=lambda b: b[2] * b[3])[:2]
-        left = [b for b in cyans if b[0] < gx - 30 and abs(b[1] - gy) < 50]
+        gap_x = _live_px(self.cfg, 30, "x")
+        gap_y = _live_px(self.cfg, 50, "y")
+        left = [b for b in cyans if b[0] < gx - gap_x and abs(b[1] - gy) < gap_y]
         if not left:
             return None
         # RESTART is the cyan square just left of Continue, and HOME sits one gap further left.
@@ -1318,7 +1347,7 @@ class Game:
         # button beside that is yellow, so the gap to the next blue square is twice as wide.
         restart = max(left, key=lambda b: b[0])
         gap = gx - restart[0]
-        if not any(abs((restart[0] - b[0]) - gap) < 80 and abs(b[1] - gy) < 40 for b in left if b is not restart):
+        if not any(abs((restart[0] - b[0]) - gap) < _live_px(self.cfg, 80, "x") and abs(b[1] - gy) < _live_px(self.cfg, 40, "y") for b in left if b is not restart):
             return None
         return restart[:2]
 
