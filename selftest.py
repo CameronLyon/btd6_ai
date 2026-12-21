@@ -1323,37 +1323,130 @@ def click_off_spots_avoid_the_panels():
 
 @test
 def closing_the_upgrade_panel_clicks_the_nearest_obstacle():
-    """Pop counts open the upgrade panel. Leaving it clicks the center of the obstacle nearest the map center."""
-    from btd6ai.game_io import Game, closest_obstacle_center, obstacle_click_from_grids
+    """Pop counts open the upgrade panel. Leaving it clicks a clear obstacle near the map center."""
+    from btd6ai.game_io import (Game, closest_obstacle_center, obstacle_click_from_grids, clickoff_clearance,
+                               clickoff_x_band, bottom_center_clickoff, clickoff_spot, CLICKOFF_MULTIPLIERS)
+    from btd6ai.slotscan import load_scan, zone_arrays
     g = Game.__new__(Game)
-    g.screen = type("S", (), {"w": 2880})()
-    g.cfg = {"screen": {"w": 2880}}
+    g.screen = type("S", (), {"w": 2880, "h": 1800})()
+    g.cfg = {"screen": {"w": 2880, "h": 1800}}
     g.tm = {"key_hold": 0.0}
-    assert g.panel_dismiss_at() == (1440, 80)
+    assert CLICKOFF_MULTIPLIERS == (8, 7, 6, 5, 4, 3)
+    assert g.panel_dismiss_at() == bottom_center_clickoff(g.cfg, 2880, 1800)
+    assert clickoff_spot(g.cfg, 2880, 1800) == bottom_center_clickoff(g.cfg, 2880, 1800)
+    low = bottom_center_clickoff(g.cfg, 2880, 1800)
+    assert low[0] == 1230 and 1680 <= low[1] <= 1733, low
 
     xs = [100, 200, 300, 400, 500, 600, 700]
     ys = [100, 200, 300, 400, 500]
     land = np.ones((5, 7), dtype=bool)
     water = np.zeros((5, 7), dtype=bool)
-    land[1:4, 0] = False            # side obstacle, kept apart by the land in column 1
-    land[1:4, 2:5] = False          # center obstacle
-    pt = obstacle_click_from_grids(land, water, xs, ys, [], (400, 300), slots=[[200, 300]], clearance=40)
+    land[2, 0] = False              # side obstacle, inside the left menu band
+    land[2, 3] = False              # center obstacle
+    land[2, 4] = False              # obstacle closer to a slot
+    blockers = np.array([[500, 300]], float)
+    pt = obstacle_click_from_grids(land, water, xs, ys, [], (400, 300), blockers, clearance=80, x_band=(250, 550))
     assert pt == (400, 300), pt
-    # a ring of obstacle cells around land: the mean falls on the land, so the click snaps onto the ring
-    land2 = np.ones((5, 7), dtype=bool)
-    land2[1:4, 2:5] = False
-    land2[2, 3] = True
-    pt = obstacle_click_from_grids(land2, water, xs, ys, [], (400, 300), slots=[], clearance=40)
-    assert pt != (400, 300) and not land2[ys.index(pt[1]), xs.index(pt[0])], pt
+    assert obstacle_click_from_grids(land, water, xs, ys, [], (400, 300), blockers, clearance=400, x_band=(250, 550)) is None
 
     cfg = make_cfg(8)
     cfg["run_name"] = "skull_tweak__test"
     cfg["screen"] = {"w": 2880, "h": 1800}
-    cfg["slots"] = json.load(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "maps", "skull_tweak.json"), encoding="utf-8"))["slots"]
+    scan = json.load(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "maps", "skull_tweak.json"), encoding="utf-8"))
+    cfg["slots"] = scan["slots"]
+    cfg["pops"] = {"left_cx": 340, "right_cx": 2124, "half_w": 150}
     live = closest_obstacle_center(cfg)
     assert live is not None
-    assert 700 <= live[0] <= 1700 and 500 <= live[1] <= 1300, live
-    assert min(((live[0] - a) ** 2 + (live[1] - b) ** 2) ** 0.5 for a, b in cfg["slots"]) > 80, live
+    x0, x1 = clickoff_x_band(cfg, 2880)
+    assert x0 <= live[0] <= x1, (live, x0, x1)
+    land, water, gx, gy, hud, _sx, _sy = zone_arrays(load_scan("skull_tweak"), 2880, 1800)
+    i = int(np.argmin(np.abs(np.asarray(gx) - live[0])))
+    j = int(np.argmin(np.abs(np.asarray(gy) - live[1])))
+    assert not land[j, i] and not water[j, i], live
+    from btd6ai.game_io import potential_slot_points, normal_tower_radius, CLICKOFF_START_MULT, CLICKOFF_MIN_MULT
+    from btd6ai.dist.layout import canonical_slots, nested
+    radius = normal_tower_radius(cfg)
+    floor = CLICKOFF_MIN_MULT * radius
+    slots = potential_slot_points(cfg)
+    geo = json.load(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "runs", "_distributed", "maps",
+                                      "skull_tweak", "geometry", "geometry.json"), encoding="utf-8"))
+    published = [item["xy"] for item in canonical_slots(geo)]
+    assert len(published) == 64, len(published)
+    slot_gap = min(((live[0] - a) ** 2 + (live[1] - b) ** 2) ** 0.5 for a, b in slots)
+    assert slot_gap >= floor, (live, slot_gap, floor)
+    assert min(((live[0] - a) ** 2 + (live[1] - b) ** 2) ** 0.5 for a, b in published) >= floor, live
+    bodies = [(a, b - 60) for a, b in published]
+    assert min(((live[0] - a) ** 2 + (live[1] - b) ** 2) ** 0.5 for a, b in bodies) >= floor, live
+    gscan = nested(geo).get("scan") or {}
+    gland, gwater, ggx, ggy, _ghud, _gsx, _gsy = zone_arrays(gscan, 2880, 1800)
+    gi = int(np.argmin(np.abs(np.asarray(ggx) - live[0])))
+    gj = int(np.argmin(np.abs(np.asarray(ggy) - live[1])))
+    assert not gland[gj, gi] and not gwater[gj, gi], live
+    cells = [(gx[ii], gy[jj]) for jj in range(len(gy)) for ii in range(len(gx)) if land[jj, ii] or water[jj, ii]]
+    cells += [(ggx[ii], ggy[jj]) for jj in range(len(ggy)) for ii in range(len(ggx)) if gland[jj, ii] or gwater[jj, ii]]
+    assert min(((live[0] - a) ** 2 + (live[1] - b) ** 2) ** 0.5 for a, b in cells) >= floor, live
+    reach = [(a, b - 60) for a, b in cells]
+    assert min(((live[0] - a) ** 2 + (live[1] - b) ** 2) ** 0.5 for a, b in reach) >= floor, live
+    # A failed multiplier steps down by one: 8x, 7x, 6x, 5x, 4x, 3x. It does not jump from 8x to 3x.
+    import btd6ai.game_io as gio
+    tried = []
+    real_pick = gio.obstacle_click_from_grids
+
+    def refuse_until_six(*args, **kwargs):
+        clear = kwargs.get("clearance", args[7] if len(args) > 7 else None)
+        tried.append(int(round(float(clear) / float(radius))))
+        if tried[-1] > 6:
+            return None
+        return real_pick(*args, **kwargs)
+
+    gio.obstacle_click_from_grids = refuse_until_six
+    try:
+        stepped = gio.closest_obstacle_center(cfg)
+    finally:
+        gio.obstacle_click_from_grids = real_pick
+    assert tried[:3] == [8, 7, 6], tried
+    assert stepped is not None
+
+    tried.clear()
+
+    def refuse_all(*args, **kwargs):
+        clear = kwargs.get("clearance", args[7] if len(args) > 7 else None)
+        tried.append(int(round(float(clear) / float(radius))))
+        return None
+
+    gio.obstacle_click_from_grids = refuse_all
+    try:
+        assert gio.closest_obstacle_center(cfg) is None
+        assert gio.clickoff_spot(cfg, 2880, 1800) == bottom_center_clickoff(cfg, 2880, 1800)
+    finally:
+        gio.obstacle_click_from_grids = real_pick
+    assert tried[:6] == [8, 7, 6, 5, 4, 3], tried
+
+    from btd6ai.hudmap import adapt_cfg_to_screen
+    from btd6ai.game_io import _zones_on_screen
+    for width, height in ((1920, 1080), (2560, 1440), (1600, 900)):
+        other = make_cfg(8)
+        other["run_name"] = "skull_tweak__test"
+        other["screen"] = {"w": 2880, "h": 1800}
+        other["slots"] = scan["slots"]
+        other["pops"] = {"left_cx": 340, "right_cx": 2124, "half_w": 150}
+        adapt_cfg_to_screen(other, width, height)
+        spot = closest_obstacle_center(other)
+        bx0, bx1 = clickoff_x_band(other, width)
+        if spot is None:
+            spot = bottom_center_clickoff(other, width, height)
+            assert spot[1] > height * 0.8, (width, height, spot)
+        else:
+            assert bx0 <= spot[0] <= bx1, (width, height, spot, bx0, bx1)
+            zones = _zones_on_screen(load_scan("skull_tweak"), other, width, height)
+            assert zones is not None
+            zland, zwarter, zxs, zys = zones[0], zones[1], zones[2], zones[3]
+            zi = int(np.argmin(np.abs(np.asarray(zxs) - spot[0])))
+            zj = int(np.argmin(np.abs(np.asarray(zys) - spot[1])))
+            assert not zland[zj, zi] and not zwarter[zj, zi], (width, height, spot)
+            scaled_slots = potential_slot_points(other)
+            need = CLICKOFF_MIN_MULT * normal_tower_radius(other)
+            assert min(((spot[0] - a) ** 2 + (spot[1] - b) ** 2) ** 0.5 for a, b in scaled_slots) >= need, (width, height, spot)
 
     clicks, keys = [], []
     state = {"panel": "left"}

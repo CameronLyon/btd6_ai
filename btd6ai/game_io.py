@@ -6,6 +6,7 @@
   OCR      - reads the money / lives / round numbers from the HUD
   Game     - ties them together: state detection, reading numbers, placing/upgrading, reset sequences
 """
+import json
 import logging
 import os
 import re
@@ -346,18 +347,125 @@ def compute_safe_points(cfg, n=3):
     return pts
 
 
+def _live_screen(cfg, width=None, height=None):
+    sc = (cfg or {}).get("screen") or {}
+    try:
+        w = int(width or sc.get("w") or 0)
+        h = int(height or sc.get("h") or 0)
+    except (TypeError, ValueError):
+        return 0, 0
+    return w, h
+
+
+def _scale_points(points, src_w, src_h, dst_w, dst_h):
+    """Map pixel points from one screen size onto another."""
+    if src_w < 1 or src_h < 1 or dst_w < 1 or dst_h < 1:
+        return list(points)
+    if src_w == dst_w and src_h == dst_h:
+        return [(float(x), float(y)) for x, y in points]
+    sx, sy = float(dst_w) / float(src_w), float(dst_h) / float(src_h)
+    return [(float(x) * sx, float(y) * sy) for x, y in points]
+
+
+_NATIVE_SCAN_CACHE = {}
+
+
+def _native_scan(info, cfg):
+    """The screen size a saved sweep was made on, and its land/water grids.
+
+    A sweep stores pixel steps, not the screen size. The grids only line up on that original size,
+    so click-off finds that size and then scales the grids to the screen in use now."""
+    from . import slotscan as _S
+    rows = (info or {}).get("land_grid") or []
+    if not rows or not rows[0]:
+        return None
+    cache_key = (id(info), str((info or {}).get("slug") or ""), len(rows), len(rows[0]),
+                 int((info or {}).get("step_x") or (info or {}).get("step") or 0))
+    cached = _NATIVE_SCAN_CACHE.get(cache_key)
+    if cached:
+        return cached
+    prefer = []
+    for src in ((cfg or {}).get("screen_calibrated"), (cfg or {}).get("screen")):
+        if isinstance(src, dict):
+            try:
+                prefer.append((int(src.get("w") or 0), int(src.get("h") or 0)))
+            except (TypeError, ValueError):
+                pass
+    prefer.extend((
+        (2880, 1800), (1920, 1080), (1920, 1200), (2560, 1440), (2560, 1600),
+        (1600, 900), (1366, 768), (3840, 2160), (1280, 720), (1680, 1050),
+    ))
+    seen = set()
+    for w, h in prefer:
+        if w < 100 or h < 100 or (w, h) in seen:
+            continue
+        seen.add((w, h))
+        got = _S.zone_arrays(info, w, h)
+        if got and len(got[3]) == len(rows) and len(got[2]) == len(rows[0]):
+            _NATIVE_SCAN_CACHE[cache_key] = ((w, h), got)
+            return (w, h), got
+    step_x = int(info.get("step_x") or info.get("step") or 0)
+    step_y = int(info.get("step_y") or step_x or 0)
+    if step_x < 1 or step_y < 1:
+        return None
+    cols, nrows = len(rows[0]), len(rows)
+    for w in range(800, 4001, 2):
+        sx = w / 1920.0
+        xs = list(range(int(round(40 * sx)), int(round(1600 * sx)) + 1, step_x))
+        if len(xs) != cols:
+            continue
+        for h in range(600, 2501, 2):
+            sy = h / 1080.0
+            ys = list(range(int(round(70 * sy)), int(round(1040 * sy)) + 1, step_y))
+            if len(ys) != nrows:
+                continue
+            got = _S.zone_arrays(info, w, h)
+            if got:
+                _NATIVE_SCAN_CACHE[cache_key] = ((w, h), got)
+                return (w, h), got
+    return None
+
+
+def _zones_on_screen(info, cfg, width, height):
+    """Land/water grids for `info`, scaled onto `width` x `height`."""
+    from . import slotscan as _S
+    native = _native_scan(info, cfg)
+    if not native:
+        got = _S.zone_arrays(info, width, height)
+        return got
+    (src_w, src_h), got = native
+    if src_w == width and src_h == height:
+        return got
+    land, water, xs, ys, _hud, _sx, _sy = got
+    live_xs, live_ys, hud, step_x, step_y = _S._scaled_grid(width, height, None, None)
+    xs_a = np.asarray(xs, dtype=float)
+    ys_a = np.asarray(ys, dtype=float)
+    sx, sy = float(src_w) / float(width), float(src_h) / float(height)
+    out_land = np.zeros((len(live_ys), len(live_xs)), dtype=bool)
+    out_water = np.zeros_like(out_land)
+    land = np.asarray(land, dtype=bool)
+    water = np.asarray(water, dtype=bool)
+    for j, y in enumerate(live_ys):
+        jj = int(np.argmin(np.abs(ys_a - (float(y) * sy))))
+        for i, x in enumerate(live_xs):
+            ii = int(np.argmin(np.abs(xs_a - (float(x) * sx))))
+            out_land[j, i] = bool(land[jj, ii])
+            out_water[j, i] = bool(water[jj, ii])
+    out_water &= ~out_land
+    return out_land, out_water, live_xs, live_ys, hud, step_x, step_y
+
+
 def _scan_for_clickoff(cfg):
-    """Land/water grids for the current map, or None when there is no usable sweep."""
+    """Land/water grids for the current map on this screen, or None when there is no usable sweep."""
     try:
         from .mapswitch import current
         from . import slotscan as _S
         slug, _mode = current(cfg)
         info = _S.load_scan(slug) if slug else None
-        sc = cfg.get("screen") or {}
-        w, h = int(sc.get("w") or 0), int(sc.get("h") or 0)
+        w, h = _live_screen(cfg)
         if not info or w < 100 or h < 100:
             return None
-        got = _S.zone_arrays(info, w, h)
+        got = _zones_on_screen(info, cfg, w, h)
         if not got:
             return None
         return got, w, h
@@ -365,68 +473,311 @@ def _scan_for_clickoff(cfg):
         return None
 
 
-def obstacle_click_from_grids(land, water, xs, ys, hud, center, slots=None, clearance=80):
-    """Center of the obstacle nearest `center`.
+# A normal tower footprint is about 50 px on the 1920x1080 reference screen, so its radius is 25 px.
+# Click-off tries 8x, then 7x, then 6x, then 5x, then 4x, then 3x. The clickable body reaches
+# farther than the footprint, and that reach is measured on the calibration screen.
+NORMAL_TOWER_RADIUS = 25
+TOWER_CLICK_RADIUS = 60
+TOWER_BODY_PX = 42
+CLICKOFF_START_MULT = 8
+CLICKOFF_MIN_MULT = 3
+CLICKOFF_MULTIPLIERS = (8, 7, 6, 5, 4, 3)
 
-    An obstacle is a sweep cell where neither a land tower nor a water tower can stand.
-    Towers cannot sit there, and the obstacle closest to the map center is away from the
-    side panels. The click is the blob's own center, snapped onto one of its cells when
-    that mean falls outside the blob."""
+
+def normal_tower_radius(cfg, width=None, height=None):
+    """Radius of a normal tower on this screen, scaled from the 1920x1080 reference."""
+    w, h = _live_screen(cfg, width, height)
+    if w < 100 or h < 100:
+        w, h = 1920, 1080
+    scale = (w / 1920.0 + h / 1080.0) / 2.0
+    return max(1, int(round(NORMAL_TOWER_RADIUS * scale)))
+
+
+def clickoff_clearance(cfg, multiplier=CLICKOFF_MIN_MULT):
+    """Gap from a click-off spot to any slot, tower body, or placeable cell, in tower radii."""
+    return int(multiplier) * normal_tower_radius(cfg)
+
+
+def _xy_points(rows):
+    """Pixel points from slot lists. Rows may be [x, y] or {"xy": [x, y]}."""
+    pts = []
+    for row in rows or []:
+        if isinstance(row, dict):
+            row = row.get("xy")
+        if not row or len(row) < 2:
+            continue
+        try:
+            pts.append((float(row[0]), float(row[1])))
+        except (TypeError, ValueError):
+            continue
+    return pts
+
+
+def _read_json_file(path):
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def _published_geometry(cfg):
+    """Cached published layout for this map, or None when this PC has no copy."""
+    try:
+        from .mapswitch import current, ROOT
+        slug, _mode = current(cfg)
+        if not slug:
+            return None
+        path = os.path.join(ROOT, "runs", "_distributed", "maps", slug, "geometry", "geometry.json")
+        return _read_json_file(path)
+    except Exception:       # noqa: BLE001 - a missing layout must not stop click-off
+        return None
+
+
+def _published_scan(packet):
+    if not isinstance(packet, dict):
+        return None
+    inner = packet.get("geometry") if isinstance(packet.get("geometry"), dict) else packet
+    scan = inner.get("scan") if isinstance(inner, dict) else None
+    return scan if isinstance(scan, dict) else None
+
+
+def _published_frame_matches(packet, cfg):
+    """True when the published pixels are already this screen's pixels."""
+    sc = cfg.get("screen") or {}
+    try:
+        live_w, live_h = int(sc.get("w") or 0), int(sc.get("h") or 0)
+    except (TypeError, ValueError):
+        return False
+    if live_w < 100 or live_h < 100 or not isinstance(packet, dict):
+        return False
+    frame = packet.get("reference_screen") if isinstance(packet.get("reference_screen"), dict) else {}
+    inner = packet.get("geometry") if isinstance(packet.get("geometry"), dict) else {}
+    canon = inner.get("canonical") if isinstance(inner.get("canonical"), dict) else {}
+    if not frame:
+        frame = canon.get("frame") if isinstance(canon.get("frame"), dict) else {}
+    try:
+        return int(frame.get("w") or 0) == live_w and int(frame.get("h") or 0) == live_h
+    except (TypeError, ValueError):
+        return False
+
+
+def potential_slot_points(cfg):
+    """Every slot a tower can stand on: live config, local sweep, and the published layout.
+
+    Published slots are included even when the live config still has the smaller local list,
+    so a later layout cannot put a tower next to the click-off spot. Scan and published points
+    are scaled onto the live screen."""
+    live_w, live_h = _live_screen(cfg)
+    pts = []
+    for key in ("slots", "big_slots"):
+        pts.extend(_xy_points(cfg.get(key)))
+    try:
+        from .mapswitch import current
+        from . import slotscan as _S
+        slug, _mode = current(cfg)
+        info = _S.load_scan(slug) if slug else None
+    except Exception:       # noqa: BLE001
+        info = None
+    if info:
+        scan_pts = _xy_points(info.get("slots")) + _xy_points(info.get("big_slots"))
+        native = _native_scan(info, cfg)
+        if native and live_w >= 100 and live_h >= 100:
+            (src_w, src_h), _got = native
+            pts.extend(_scale_points(scan_pts, src_w, src_h, live_w, live_h))
+        else:
+            pts.extend(scan_pts)
+    packet = _published_geometry(cfg)
+    if packet:
+        try:
+            from .dist.layout import canonical_frame, canonical_slots
+            pub_pts = _xy_points(canonical_slots(packet))
+            src_w, src_h = canonical_frame(packet)
+        except Exception:   # noqa: BLE001
+            pub_pts = _xy_points(packet.get("slots"))
+            src_w, src_h = 0, 0
+        scan = _published_scan(packet)
+        if scan:
+            pub_pts.extend(_xy_points(scan.get("slots")))
+            pub_pts.extend(_xy_points(scan.get("big_slots")))
+            pub_pts.extend(_xy_points(scan.get("canonical_slots")))
+        if src_w < 100 or src_h < 100:
+            frame = packet.get("reference_screen") if isinstance(packet.get("reference_screen"), dict) else {}
+            try:
+                src_w, src_h = int(frame.get("w") or 0), int(frame.get("h") or 0)
+            except (TypeError, ValueError):
+                src_w, src_h = 0, 0
+        if live_w >= 100 and live_h >= 100 and src_w >= 100 and src_h >= 100:
+            pts.extend(_scale_points(pub_pts, src_w, src_h, live_w, live_h))
+        elif _published_frame_matches(packet, cfg):
+            pts.extend(pub_pts)
+    seen = set()
+    out = []
+    for x, y in pts:
+        key = (round(x, 1), round(y, 1))
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append((x, y))
+    return out
+
+
+def _tower_reach_points(points, cfg):
+    """Slot points plus the body and the top of the clickable tower that stands there."""
+    body = float(_live_px(cfg, TOWER_BODY_PX))
+    reach = float(_live_px(cfg, TOWER_CLICK_RADIUS))
+    out = []
+    for x, y in points:
+        out.append((float(x), float(y)))
+        out.append((float(x), float(y) - body))
+        out.append((float(x), float(y) - reach))
+    return out
+
+
+def clickoff_x_band(cfg, width):
+    """Horizontal span that stays out of the upgrade panels and the tower shop."""
+    pc = cfg.get("pops") or {}
+    half = int(pc.get("half_w") or _live_px(cfg, 110, "x"))
+    pad = _live_px(cfg, 30, "x")
+    left_cx = pc.get("left_cx")
+    right_cx = pc.get("right_cx")
+    x0 = int(left_cx) + half + pad if left_cx else int(round(0.18 * width))
+    x1 = int(right_cx) - half - pad if right_cx else int(round(0.68 * width))
+    if x1 <= x0:
+        x0, x1 = int(round(0.22 * width)), int(round(0.62 * width))
+    return x0, x1
+
+
+def _clickoff_blockers(cfg, land, water, xs, ys):
+    """Slots, tower bodies, and every sweep cell a tower can stand on, now or in a later layout."""
+    pts = _tower_reach_points(potential_slot_points(cfg), cfg)
     land = np.asarray(land, dtype=bool)
     water = np.asarray(water, dtype=bool)
-    obstacle = ~(land | water)
-    xs = [int(x) for x in xs]
-    ys = [int(y) for y in ys]
+    cells = []
     for j, y in enumerate(ys):
         for i, x in enumerate(xs):
-            if any(a <= x <= c and b <= y <= d for a, b, c, d in hud):
-                obstacle[j, i] = False
-    n, lab = cv2.connectedComponents(obstacle.astype(np.uint8), connectivity=8)
-    cx, cy = float(center[0]), float(center[1])
-    slot_pts = np.array(slots or [], dtype=float).reshape(-1, 2)
-    best = None
-    fallback = None
-    for k in range(1, n):
-        jj, ii = np.nonzero(lab == k)
-        if len(jj) < 3:
-            continue
-        mx = float(np.mean([xs[i] for i in ii]))
-        my = float(np.mean([ys[j] for j in jj]))
-        d = np.hypot(np.array([xs[i] for i in ii], float) - mx, np.array([ys[j] for j in jj], float) - my)
-        t = int(np.argmin(d))
-        px, py = int(xs[ii[t]]), int(ys[jj[t]])
-        dist = float(np.hypot(px - cx, py - cy))
-        clear = True
-        if len(slot_pts):
-            clear = float(np.min(np.hypot(slot_pts[:, 0] - px, slot_pts[:, 1] - py))) >= float(clearance)
-        row = (dist, px, py)
-        if fallback is None or dist < fallback[0]:
-            fallback = row
-        if clear and (best is None or dist < best[0]):
-            best = row
-    pick = best or fallback
-    if pick is None:
-        return None
-    return (int(pick[1]), int(pick[2]))
+            if land[j, i] or water[j, i]:
+                cells.append((float(x), float(y)))
+    pts.extend(_tower_reach_points(cells, cfg))
+    if not pts:
+        return np.zeros((0, 2), dtype=float)
+    return np.array(pts, dtype=float)
 
 
-def closest_obstacle_center(cfg):
-    """Click-off spot from the map sweep: the center of the obstacle nearest the map center."""
+def _union_clickoff_grids(cfg):
+    """Local sweep, with any published placeable cell also treated as occupied.
+
+    A cell is a click-off obstacle only when neither sweep says a tower can stand there."""
     got = _scan_for_clickoff(cfg)
     if not got:
         return None
-    (land, water, xs, ys, hud, _sx, _sy), w, h = got
+    (land, water, xs, ys, hud, sx, sy), w, h = got
+    land = np.asarray(land, dtype=bool).copy()
+    water = np.asarray(water, dtype=bool).copy()
+    packet = _published_geometry(cfg)
+    scan = _published_scan(packet) if packet else None
+    if scan:
+        try:
+            other = _zones_on_screen(scan, cfg, w, h)
+        except Exception:   # noqa: BLE001
+            other = None
+        if other and list(other[2]) == list(xs) and list(other[3]) == list(ys):
+            land |= np.asarray(other[0], dtype=bool)
+            water |= np.asarray(other[1], dtype=bool)
+            water &= ~land
+    return (land, water, xs, ys, hud, sx, sy), w, h
+
+
+def obstacle_click_from_grids(land, water, xs, ys, hud, center, blockers=None, clearance=180, x_band=None):
+    """Obstacle cell nearest `center` that is clear of towers and outside the side menus.
+
+    An obstacle is a sweep cell where neither a land tower nor a water tower can stand.
+    The cell must also sit at least `clearance` from every blocker, and its x must stay
+    inside `x_band` so the click misses the upgrade panels and the tower shop."""
+    land = np.asarray(land, dtype=bool)
+    water = np.asarray(water, dtype=bool)
+    xs = [int(x) for x in xs]
+    ys = [int(y) for y in ys]
+    cx, cy = float(center[0]), float(center[1])
+    block = np.asarray(blockers if blockers is not None else [], dtype=float).reshape(-1, 2)
+    x0, x1 = (None, None) if not x_band else (int(x_band[0]), int(x_band[1]))
+    best = None
+    for j, y in enumerate(ys):
+        for i, x in enumerate(xs):
+            if land[j, i] or water[j, i]:
+                continue
+            if any(a <= x <= c and b <= y <= d for a, b, c, d in hud):
+                continue
+            if x0 is not None and not (x0 <= x <= x1):
+                continue
+            if len(block):
+                gap = float(np.min(np.hypot(block[:, 0] - x, block[:, 1] - y)))
+            else:
+                gap = 9999.0
+            if gap < float(clearance):
+                continue
+            dist = float(np.hypot(x - cx, y - cy))
+            row = (dist, -gap, int(x), int(y))
+            if best is None or dist < best[0] or (dist == best[0] and gap > -best[1]):
+                best = row
+    if best is None:
+        return None
+    return (int(best[2]), int(best[3]))
+
+
+def bottom_center_clickoff(cfg, width=None, height=None):
+    """Bottom-center of the game area, as far down as the map still goes.
+
+    Used when the sweep has no obstacle cell that is clear of towers and outside the side menus."""
     from . import slotscan as _S
+    sc = cfg.get("screen") or {}
+    w = int(width or sc.get("w") or 2880)
+    h = int(height or sc.get("h") or 1800)
     sx, sy = float(w) / 1920.0, float(h) / 1080.0
+    x0, y0, x1, y1 = _S._BASE_FIELD
+    field = (int(round(x0 * sx)), int(round(y0 * sy)), int(round(x1 * sx)), int(round(y1 * sy)))
+    inset = max(4, int(round(8 * sy)))
+    x = int(round((field[0] + field[2]) / 2.0))
+    y = min(h - 1, field[3] - inset)
+    y = max(field[1], y)
+    return (x, y)
 
-    def box(b):
-        x0, y0, x1, y1 = b
-        return (int(round(x0 * sx)), int(round(y0 * sy)), int(round(x1 * sx)), int(round(y1 * sy)))
 
-    field = box(_S._BASE_FIELD)
-    center = ((field[0] + field[2]) / 2.0, (field[1] + field[3]) / 2.0)
-    clearance = _live_px(cfg, CLICKOFF_CLEARANCE)
-    return obstacle_click_from_grids(land, water, xs, ys, hud, center, cfg.get("slots"), clearance)
+def closest_obstacle_center(cfg):
+    """Click-off spot: an obstacle cell in the center band, as far from every slot as the map allows.
+
+    The search tries 8x, then 7x, then 6x, then 5x, then 4x, then 3x the normal tower radius.
+    None when 3x still finds no cell. The caller then uses the bottom-center of the game area."""
+    got = _union_clickoff_grids(cfg)
+    if not got:
+        return None
+    (land, water, xs, ys, hud, _sx, _sy), w, h = got
+    center = ((float(xs[0]) + float(xs[-1])) / 2.0, (float(ys[0]) + float(ys[-1])) / 2.0)
+    blockers = _clickoff_blockers(cfg, land, water, xs, ys)
+    band = clickoff_x_band(cfg, w)
+    radius = normal_tower_radius(cfg, w, h)
+    for mult in CLICKOFF_MULTIPLIERS:
+        clear = mult * radius
+        pt = obstacle_click_from_grids(land, water, xs, ys, hud, center, blockers, clear, band)
+        if pt:
+            log.info("click-off search: %dx normal tower radius (%d px) -> %s", mult, clear, pt)
+            return pt
+        log.info("click-off search: %dx normal tower radius (%d px) found no center-band click", mult, clear)
+    return None
+
+
+def clickoff_spot(cfg, width=None, height=None):
+    """The click that closes a tower panel: 8x, 7x, 6x, 5x, 4x, 3x, then the bottom-center fallback."""
+    pt = closest_obstacle_center(cfg)
+    if pt:
+        return pt
+    w, h = _live_screen(cfg, width, height)
+    if w < 100 or h < 100:
+        w, h = 2880, 1800
+    pt = bottom_center_clickoff(cfg, w, h)
+    log.info("click-off search: 3x found no center-band click, using bottom center %s", pt)
+    return pt
 
 
 # ------------------------------------------------------------------------------------ input
@@ -637,11 +988,8 @@ class Game:
         self._check_setup()
         self.safe_pts = compute_safe_points(cfg)
         self._safe_known = placeable_cells(cfg) is not None or bool(cfg.get("slots"))    # else: no map data to pick them from
-        self._obstacle_click = closest_obstacle_center(cfg)
-        if self._obstacle_click:
-            log.info("click-off spot (center of the obstacle nearest the map center): %s", self._obstacle_click)
-        else:
-            log.info("click-off spots (to close a tower's panel): %s", self.safe_pts)
+        self._obstacle_click = clickoff_spot(cfg, self.screen.w, self.screen.h)
+        log.info("click-off spot: %s", self._obstacle_click)
 
     def _check_setup(self):
         problems = []
@@ -1210,26 +1558,21 @@ class Game:
             self.sleep(0.15)
 
     def panel_dismiss_at(self):
-        """The spot clicked to close a tower's panel: the center of the obstacle nearest the map center.
+        """The spot clicked to close a tower's panel.
 
-        Towers cannot stand on an obstacle, and the obstacle nearest the middle of the map is away from
-        the side panels. With no sweep the old safe point is used, and with no map data at all the
-        top-center strip."""
-        pt = getattr(self, "_obstacle_click", None)
-        if pt:
-            return pt
-        pt = closest_obstacle_center(self.cfg)
-        if pt:
-            self._obstacle_click = pt
-            return pt
-        pts = getattr(self, "safe_pts", None)
-        if pts and getattr(self, "_safe_known", False):
-            return pts[0]
+        The spot is an obstacle cell from the map sweep, inside the center band between the upgrade
+        panels and the tower shop. The search tries 8x, then 7x, then 6x, then 5x, then 4x, then 3x
+        the normal tower radius from every slot, tower body, and placeable cell. When 3x finds no cell,
+        the click goes to the bottom center of the game area. The spot is recomputed so a later
+        published layout is included."""
         w = int(getattr(getattr(self, "screen", None), "w", 0) or (self.cfg.get("screen") or {}).get("w") or 2880)
-        return (w // 2, _live_px(self.cfg, 80, "y"))
+        h = int(getattr(getattr(self, "screen", None), "h", 0) or (self.cfg.get("screen") or {}).get("h") or 1800)
+        pt = clickoff_spot(self.cfg, w, h)
+        self._obstacle_click = pt
+        return pt
 
     def deselect(self):
-        """Click the obstacle nearest the map center so the upgrade panel closes without buying anything."""
+        """Click a clear obstacle near the map center so the upgrade panel closes without buying anything."""
         x, y = self.panel_dismiss_at()
         for _ in range(2):
             with actions.doing("close panel"):
