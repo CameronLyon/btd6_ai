@@ -351,12 +351,12 @@ class FailSafeException(Exception):
     """Raised when the cursor is parked in the top-left corner (the manual kill switch)."""
 
 
-NEVER_KEYS = ("esc", "escape")       # the bot clicks instead: the Claude app reads a synthetic Escape as the user's stop
+NEVER_KEYS = ("esc", "escape")       # ordinary key presses stay blocked; closing a panel uses press_escape()
 
 
 def refuse_escape(k):
     if str(k).strip().lower() in NEVER_KEYS:
-        raise GameStateError("the bot never presses Escape - click the on-screen button instead (settings cog, back arrow)")
+        raise GameStateError("Escape is only sent to close a tower panel or the settings menu")
 
 
 class Inputs:
@@ -395,6 +395,14 @@ class Inputs:
         down = self.p.keyDown(k)
         time.sleep(hold)
         up = self.p.keyUp(k)
+        return bool(down and up)
+
+    def escape(self, hold=0.05):
+        """Send Escape. Only the panel-close and settings-close paths call this."""
+        self._failsafe()
+        down = self.p.keyDown("esc")
+        time.sleep(hold)
+        up = self.p.keyUp("esc")
         return bool(down and up)
 
 
@@ -596,6 +604,13 @@ class Game:
         actions.note(label, label)
         if sent is False:
             log.warning("key %r was not sent", k)
+
+    def press_escape(self):
+        """Close the open tower panel, or the settings menu, with Escape."""
+        sent = self.io.escape(self.tm.get("key_hold", 0.05))
+        actions.note("pressed esc", "pressed esc")
+        if sent is False:
+            log.warning("Escape was not sent")
 
     def _in_never_click(self, x, y):
         for rx, ry, rw, rh in self.cfg.get("never_click") or []:
@@ -1135,24 +1150,51 @@ class Game:
         w = int(getattr(getattr(self, "screen", None), "w", 0) or (self.cfg.get("screen") or {}).get("w") or 2880)
         return (w // 2, _live_px(self.cfg, 80, "y"))
 
+    def _settings_open(self):
+        """True while the in-game settings / pause menu is showing."""
+        try:
+            return self.pause_restart_at() is not None
+        except Exception:
+            return False
+
+    def close_settings(self):
+        """Leave the settings menu with Escape. A second press is only sent while that menu is still open."""
+        if not self._settings_open():
+            return False
+        log.info("settings menu is open - pressing Escape")
+        with actions.doing("close settings"):
+            self.press_escape()
+        self.sleep(0.35)
+        if self._settings_open():
+            log.info("settings menu is still open - pressing Escape again")
+            with actions.doing("close settings"):
+                self.press_escape()
+            self.sleep(0.35)
+        return not self._settings_open()
+
     def deselect(self):
-        """Click the top-center grass so the upgrade panel closes without buying anything."""
-        x, y = self.panel_dismiss_at()
+        """Press Escape so the upgrade panel closes without buying anything.
+
+        Escape also opens the settings menu when nothing is selected, so it is pressed only while the
+        panel is open. If that press lands on the settings menu, Escape is pressed again to leave it."""
+        if self.panel_open() is None and not self._settings_open():
+            return True
         for _ in range(2):
-            with actions.doing("close panel"):
-                self.click(x, y)
-            self.sleep(0.25)
-            if self.panel_open() is None:
+            if self.panel_open() is not None:
+                with actions.doing("close panel"):
+                    self.press_escape()
+                self.sleep(0.25)
+            if self._settings_open():
+                self.close_settings()
+            if self.panel_open() is None and not self._settings_open():
                 return True
             self.sleep(0.25)
-            if self.panel_open() is None:
-                return True
-        log.warning("a tower panel is still open after clicking off at (%s, %s)", x, y)
+        log.warning("a tower panel is still open after Escape")
         return False
 
     def ensure_closed(self):
         """Close any tower panel left open before clicking a slot (it can sit right on top of the slot)."""
-        if self.panel_open() is not None:
+        if self.panel_open() is not None or self._settings_open():
             self.deselect()
 
     def focus(self):
@@ -1362,15 +1404,10 @@ class Game:
         return max(greens, key=lambda b: b[2] * b[3])[:2]
 
     def dismiss_pause(self):
-        """Close the pause menu with Continue. Restart is the other button, and clicking it asks to start over."""
-        pt = self.pause_continue_at()
-        if pt is None:
+        """Close the pause menu with Escape. Restart is the other button, and clicking it asks to start over."""
+        if self.pause_restart_at() is None and self.pause_continue_at() is None:
             return False
-        log.info("pause menu: clicking Continue at (%s, %s)", pt[0], pt[1])
-        with actions.doing("continue"):
-            self.click(pt[0], pt[1])
-        self.sleep(0.8)
-        return True
+        return self.close_settings()
 
     def restart_game(self):
         """Open the pause menu with the settings gear, then Restart, then the green confirm.

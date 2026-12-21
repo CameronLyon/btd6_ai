@@ -20,7 +20,7 @@ Measured on this machine after the hero is applied to `config.json` (Skull Tweak
 
 | Piece | Value |
 | --- | --- |
-| Inputs | 392 = 7 + 5×28 + 28 targeting + 9 threats + 16×13 board |
+| Inputs | 392 = 7 + 5×28 + 28 targeting + 9 threats + 16×13 board, until the server advertises v2. V2 is 1144 = the same 392 prefix plus 64×13 board records and 64×2 age channels. The legacy fingerprint stays exact until that advertisement. |
 | Hidden | 128, 128 |
 | Outputs | 1038 = 2 + 4×28 + 28 targeting + 28×32 slot buys, or 1934 after a published 64-slot layout |
 | Towers | 28, hero last |

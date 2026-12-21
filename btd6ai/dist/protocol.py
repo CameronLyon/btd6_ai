@@ -3,7 +3,7 @@ import hashlib
 import json
 from datetime import datetime, timezone
 
-from btd6ai.dist import CLIENT_VERSION, CONTRACT, PROTOCOL_VERSION, actions_for
+from btd6ai.dist import CLIENT_VERSION, CONTRACT, LEGACY_PROFILE, PROTOCOL_VERSION, V2_PROFILE, actions_for
 
 API = "/api/v1"
 
@@ -49,11 +49,13 @@ def scoring_block():
     }
 
 
-def fingerprint_body(map_id, revision, mode, hero, tower_names, slot_positions, gamma, n_step):
+def fingerprint_body(map_id, revision, mode, hero, tower_names, slot_positions, gamma, n_step, profile=None):
     """What must match before a game can train the shared brain.
 
     Left out on purpose: trainer name, resolution, local click offsets, exploration.
+    The legacy body stays byte-identical until the server advertises the v2 profile.
     """
+    profile = dict(profile or LEGACY_PROFILE)
     return {
         "protocol": PROTOCOL_VERSION,
         "map_id": str(map_id),
@@ -62,13 +64,13 @@ def fingerprint_body(map_id, revision, mode, hero, tower_names, slot_positions, 
         "hero": str(hero or ""),
         "towers": list(tower_names),
         "slots": [[round(float(u), 6), round(float(v), 6)] for u, v in slot_positions],
-        "obs_dim": int(CONTRACT["obs_dim"]),
-        "obs_schema": "7+5T+T_target+9_threat+16*13",
+        "obs_dim": int(profile.get("obs_dim") or LEGACY_PROFILE["obs_dim"]),
+        "obs_schema": str(profile.get("obs_schema") or LEGACY_PROFILE["obs_schema"]),
         "n_actions": int(actions_for(len(slot_positions)) or CONTRACT["n_actions"]),
         "hidden": list(CONTRACT["hidden"]),
-        "board_slots": int(CONTRACT["board_slots"]),
-        "tower_feats": int(CONTRACT["tower_feats"]),
-        "preprocessing": "legacy-screen-normalized-v1",
+        "board_slots": int(profile.get("board_slots") or LEGACY_PROFILE["board_slots"]),
+        "tower_feats": int(profile.get("tower_feats") or LEGACY_PROFILE["tower_feats"]),
+        "preprocessing": str(profile.get("preprocessing") or LEGACY_PROFILE["preprocessing"]),
         "gamma": float(gamma),
         "n_step": int(n_step),
         "scoring": scoring_block(),
@@ -76,9 +78,9 @@ def fingerprint_body(map_id, revision, mode, hero, tower_names, slot_positions, 
     }
 
 
-def fingerprint(map_id, revision, mode, hero, tower_names, slot_positions, gamma, n_step):
+def fingerprint(map_id, revision, mode, hero, tower_names, slot_positions, gamma, n_step, profile=None):
     return sha256_json(fingerprint_body(
-        map_id, revision, mode, hero, tower_names, slot_positions, gamma, n_step))
+        map_id, revision, mode, hero, tower_names, slot_positions, gamma, n_step, profile))
 
 
 def compatibility_errors(model):
@@ -94,16 +96,22 @@ def compatibility_errors(model):
     if towers != CONTRACT["towers"]:
         errors.append("expected %d tower entries including the hero, found %d" % (CONTRACT["towers"], towers))
     obs = int(getattr(model, "obs_dim", 0) or 0)
-    if obs != CONTRACT["obs_dim"]:
-        errors.append("expected %d inputs, found %d" % (CONTRACT["obs_dim"], obs))
+    board = int(getattr(model, "board_slots", 0) or 0)
+    feats = int(getattr(model, "tower_feats", 0) or 0)
+    legacy = obs == LEGACY_PROFILE["obs_dim"] and board == LEGACY_PROFILE["board_slots"]
+    raw = obs == V2_PROFILE["obs_dim"] and board == V2_PROFILE["board_slots"]
+    if not (legacy or raw):
+        errors.append("expected %d or %d inputs, found %d" % (
+            LEGACY_PROFILE["obs_dim"], V2_PROFILE["obs_dim"], obs))
     actions = int(getattr(model, "n_actions", 0) or 0)
     if expect_actions is not None and actions != expect_actions:
         errors.append("expected %d outputs, found %d" % (expect_actions, actions))
-    board = int(getattr(model, "board_slots", 0) or 0)
-    feats = int(getattr(model, "tower_feats", 0) or 0)
-    if board != CONTRACT["board_slots"] or feats != CONTRACT["tower_feats"]:
-        errors.append("expected %d board records of %d features, found %d of %d" % (
-            CONTRACT["board_slots"], CONTRACT["tower_feats"], board, feats))
+    if feats != CONTRACT["tower_feats"]:
+        errors.append("expected %d tower features, found %d" % (CONTRACT["tower_feats"], feats))
+    if legacy and board != LEGACY_PROFILE["board_slots"]:
+        errors.append("expected %d board records, found %d" % (LEGACY_PROFILE["board_slots"], board))
+    if raw and board != V2_PROFILE["board_slots"]:
+        errors.append("expected %d board records, found %d" % (V2_PROFILE["board_slots"], board))
     hidden = list(CONTRACT["hidden"])
     return errors, hidden
 

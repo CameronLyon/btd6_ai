@@ -439,8 +439,7 @@ class Panel(tk.Tk):
         note = ("Each map keeps its own network. The default algorithm is another map's network, copied once "
                 "as a starting point. A round survived is +1, or +1.1 when no lives were lost that round. "
                 "Winning is +50. Losing is -20. Each life lost is -0.1 and each life gained is +0.1. "
-                "A tower that ends on 0 pops is banned from that slot. Glue Gunner, Monkey Village, and "
-                "Banana Farm are exempt. A startup whose first round moves the life total is not reused.")
+                "Tower pops, money spent, and rounds owned are shown as facts. They are not a grade.")
         tk.Label(self.main, text=note, bg=BG, fg=MUTED, font=("Segoe UI", 9), wraplength=1220,
                  justify="left").pack(fill="x", padx=14, pady=(0, 8))
 
@@ -1112,6 +1111,10 @@ class Panel(tk.Tk):
                 "—" if rms is None else rms,
                 data.get("disabled_slots") if data.get("disabled_slots") is not None else "—"),
             "last geometry sync %s" % (data.get("last_sync") or "never"),
+            "observation %s    schema %s" % (
+                data.get("obs_dim") or "—", data.get("obs_schema") or "—"),
+            "model %s    sync %s" % (
+                data.get("active_model_id") or "—", data.get("connection_label") or data.get("connection") or "—"),
         ]
         if cal:
             lines.append("calibration %s" % (cal.get("status") or "assigned"))

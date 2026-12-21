@@ -19,6 +19,7 @@ from btd6ai.dist.httpapi import Client as HttpClient
 from btd6ai.dist.identity import load_or_create
 from btd6ai.dist.journal import Journal
 from btd6ai.dist.paths import cache_dir, inbox_dir, safe_id, status_path
+from btd6ai.dist import LEGACY_PROFILE, profile_from_packet
 from btd6ai.dist.protocol import API, compatibility_errors, fingerprint, sha256_bytes, utc_now
 from btd6ai.dist.recorder import GameRecorder
 from btd6ai.dist import trace
@@ -267,6 +268,8 @@ class DistSession:
         self.session_id = ""
         self.revision = 0
         self.fingerprint = ""
+        self.profile = dict(LEGACY_PROFILE)
+        self.profile_error = ""
         self.connected = False
         self.connection = "disconnected"
         self.paused = False
@@ -355,15 +358,49 @@ class DistSession:
             return len(slots)
         return len(self.cfg.get("slots") or [])
 
+    def select_profile(self, packet=None):
+        """Choose the observation profile the server advertised. Legacy stays until v2 is named."""
+        packet = self.cache.read_geometry() if packet is None else packet
+        profile, err = profile_from_packet(packet or {})
+        self.profile = profile
+        self.profile_error = err
+        if err:
+            self.connection = "incompatible"
+            self.block_reason = err
+            self.ready = False
+            self.log.warning("Observation profile rejected: %s", err)
+        return profile
+
+    def apply_profile(self, cfg=None):
+        cfg = self.cfg if cfg is None else cfg
+        cfg["observation"] = dict(self.profile or LEGACY_PROFILE)
+        return cfg["observation"]
+
     def recompute_fingerprint(self):
         geometry = self.cache.read_geometry() or {}
-        self.revision = int(geometry.get("revision") or self.revision or 0)
+        self.select_profile(geometry)
+        self.revision = int(geometry.get("revision") or geometry.get("map_revision") or self.revision or 0)
         agent_cfg = self.cfg.get("agent") or {}
         positions = _slot_positions(geometry, self._n_slots())
         self.fingerprint = fingerprint(
             self.map_id, self.revision, self.mode, self.hero, self._tower_names(), positions,
-            float(agent_cfg.get("gamma", 0.98)), int(agent_cfg.get("n_step", 8)))
+            float(agent_cfg.get("gamma", 0.98)), int(agent_cfg.get("n_step", 8)), self.profile)
+        self.apply_profile()
         return self.fingerprint
+
+    def reload_knowledge(self, knowledge):
+        """Replace the in-memory knowledge with the server file promoted for this game."""
+        from btd6ai.buildmodel import Knowledge
+        path = self.cache.knowledge_path()
+        if knowledge is None or not os.path.exists(path):
+            if knowledge is not None:
+                knowledge.drop_retired()
+            return knowledge
+        fresh = Knowledge(path)
+        for key in Knowledge.KEYS:
+            setattr(knowledge, key, getattr(fresh, key))
+        knowledge.drop_retired()
+        return knowledge
 
     def _approval_due(self):
         return time.monotonic() >= self._next_enroll
@@ -1300,6 +1337,19 @@ class DistSession:
     def attach(self, agent, env):
         """Load the verified server weights into memory. Never writes them back."""
         agent.distributed = True
+        if self.profile_error:
+            self.ready = False
+            self.block_reason = self.profile_error
+            self.hud["task"] = "incompatible observation"
+            self.publish_status()
+            return False
+        if int(getattr(env.model, "obs_dim", 0) or 0) != int((self.profile or {}).get("obs_dim") or 0):
+            self.ready = False
+            self.block_reason = "observation size %s does not match the server profile %s" % (
+                getattr(env.model, "obs_dim", 0), (self.profile or {}).get("obs_dim"))
+            self.hud["task"] = "incompatible observation"
+            self.publish_status()
+            return False
         errors, _hidden = compatibility_errors(env.model)
         if errors:
             self.ready = False
@@ -1401,6 +1451,12 @@ class DistSession:
             self.ready = False
             self.block_reason = "calibrate this screen against the server map before play"
             return False
+        try:
+            self.reload_knowledge(getattr(env, "k", None) or getattr(env.model, "k", None))
+            if getattr(env, "model", None) is not None:
+                env.model.k = env.k if getattr(env, "k", None) is not None else env.model.k
+        except Exception as exc:
+            self.log.warning("could not reload server knowledge: %s", exc)
         self.game_id = str(uuid.uuid4())
         self.game_started = time.time()
         self.in_game = True
@@ -1415,6 +1471,8 @@ class DistSession:
             "hero": self.hero,
             "mode": self.mode,
             "map_id": self.map_id,
+            "obs_dim": int((self.profile or {}).get("obs_dim") or 0),
+            "obs_schema": str((self.profile or {}).get("obs_schema") or ""),
         }
         try:
             self.knowledge_before = snapshot_knowledge(env.model.k)
@@ -1481,20 +1539,22 @@ class DistSession:
         recorder = self.recorder or GameRecorder()
         if getattr(env, "model", None) is not None:
             for tw in env.model.towers:
-                if tw.pops is None:
-                    recorder.pops.append({
-                        "at": utc_now(), "tower": env.model.name(tw.t), "slot": int(tw.slot),
-                        "pops": None, "state": "unknown"})
-                else:
-                    recorder.pops.append({
-                        "at": utc_now(), "tower": env.model.name(tw.t), "slot": int(tw.slot),
-                        "pops": int(tw.pops), "state": "read"})
+                fact = env.model.tower_facts(tw, getattr(env, "rounds_done", env.model.round_now))
+                recorder.pops.append({
+                    "at": utc_now(), "tower": fact["tower"], "slot": fact["slot"],
+                    "pops": fact["pops"], "state": "read" if fact["pops_known"] else "unknown",
+                    "counter_kind": fact["counter_kind"], "total_spent": fact["total_spent"],
+                    "placed_round": fact["placed_round"], "observed_round": fact["observed_round"],
+                    "rounds_owned": fact["rounds_owned"], "tiers": fact["tiers"],
+                    "read_age": fact["read_age"]})
         try:
             after = snapshot_knowledge(env.model.k)
-            keys = tuple(getattr(env.model.k, "KEYS", ()) or ())
         except Exception:
-            after, keys = {}, ()
-        delta = knowledge_delta(self.knowledge_before, after, keys)
+            after = {}
+        from btd6ai.buildmodel import PRICE_KEYS
+        delta = knowledge_delta(self.knowledge_before, after, PRICE_KEYS)
+        if not delta.get("keys"):
+            delta = {}
         ledger = getattr(env, "ledger", None)
         rewards = {
             "steps": recorder.rewards,
@@ -2182,7 +2242,9 @@ class DistSession:
     def layout_mismatch(self, env):
         if env is None or getattr(env, "model", None) is None:
             return False
-        return int(getattr(env.model, "n_slots", 0) or 0) != int(self._n_slots() or 0)
+        if int(getattr(env.model, "n_slots", 0) or 0) != int(self._n_slots() or 0):
+            return True
+        return int(getattr(env.model, "obs_dim", 0) or 0) != int((self.profile or {}).get("obs_dim") or 0)
 
     def _restore_calibration_job(self):
         from btd6ai.dist.calibrate import load_job
@@ -3044,6 +3106,9 @@ class DistSession:
             "recent_commands": self.commands[-8:],
             "review": self.review,
             "fingerprint": self.fingerprint,
+            "obs_dim": int((self.profile or {}).get("obs_dim") or 0),
+            "obs_schema": str((self.profile or {}).get("obs_schema") or ""),
+            "board_slots": int((self.profile or {}).get("board_slots") or 0),
             "map_revision": int(self.revision or 0),
             "sweep_revision": int(self.sweep_revision or 0),
             "alignment_status": self.alignment_status,

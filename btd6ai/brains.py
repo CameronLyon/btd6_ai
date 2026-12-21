@@ -126,7 +126,7 @@ def install_foundation(src_model, dst_model, build):
     if build.n_target:
         widen_for_targets(dst_model, dst_model, build.T)
     if build.slot_pick:
-        widen_for_slots(dst_model, dst_model, build.T, build.n_slots, build.SLOT0, build.slot_prior_matrix())
+        widen_for_slots(dst_model, dst_model, build.T, build.n_slots, build.SLOT0, None)
 
 
 def consume_reseed(run_dir, model_path, replay_path, build, runs_dir, log=None):

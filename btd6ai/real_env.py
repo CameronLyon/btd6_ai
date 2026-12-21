@@ -82,7 +82,7 @@ class RealEnv(BaseEnv):
             # first look: allow up to 30 s so a round that is still running (3x speed) can finish
             st = g.wait_state(("idle", "defeat", "victory", "paused"), timeout=30 if attempt == 0 else 10)
             if st == "paused":
-                log.info("pause menu is open - clicking Continue")
+                log.info("pause menu is open - pressing Escape")
                 g.dismiss_pause()
                 continue
             if st in ("defeat", "victory"):
@@ -350,9 +350,17 @@ class RealEnv(BaseEnv):
         book.append(mismatch)
 
     def _review_pops(self):
-        """Defeat screen -> 'Review Map' (towers visible again) -> read every tower's pop counter -> back to the
-        Defeat screen so the normal restart clicks still work."""
+        """Read the final pop counters after the game ends.
+
+        A loss opens Review Map, reads every tower, then returns to the Defeat screen.
+        A win tries the board once. The Victory card has no Review Map, so a covered
+        board is left unread instead of clicking every tower through the card.
+        """
         g = self.game
+        st = g.state()
+        if st == "victory":
+            self._read_victory_pops()
+            return
         rv = (self.cfg.get("pops") or {}).get("review")
         if not rv:
             return
@@ -389,6 +397,17 @@ class RealEnv(BaseEnv):
             self.sample_pops()
         finally:
             self._click_review_continue(rv)
+
+    def _read_victory_pops(self):
+        """Read pops on a win if a tower panel can still open. Stop after one failed select."""
+        if not self.model.towers:
+            return
+        slot = self.model.towers[0].slot
+        if not self._select_tower(slot, wait=0.6):
+            log.warning("Victory card is up, so the final pop counters were not read")
+            return
+        self.game.deselect()
+        self.sample_pops()
 
     def _click_review_continue(self, rv):
         g = self.game
@@ -973,7 +992,7 @@ class RealEnv(BaseEnv):
                 # $160 upgrade with $200 coming in reads as the bank going UP). The button can: its price moves on to the next tier.
                 bought_by_button = self._button_moved(path, seen_price, tw.tiers[path] + 1)
         finally:
-            g.deselect()      # click off and verify the panel closed (it covers other slots and the pop digits)
+            g.deselect()      # Escape closes the panel (it covers other slots and the pop digits)
         # What the button said beats a remembered price that income may have skewed: a stale $500 in memory for a $205 upgrade
         # made a real $205 drop look too small to be a purchase (seen live: the record of the tower fell a tier behind).
         ref = seen_price if seen_price else known

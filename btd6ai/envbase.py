@@ -40,6 +40,7 @@ class BaseEnv:
         self.lives = cfg["game"]["start_lives"]
         self.rounds_done = 0
         self.stats = {}
+        self._end_pops_read = False
 
     # ---- hooks -------------------------------------------------------------------------
     def _reset_game(self):
@@ -80,8 +81,7 @@ class BaseEnv:
         self.hero_pops_round = None
         self.lost_to = []
         self.death_round = None
-        self._low_sampled = False
-        self._final_sampled = False
+        self._end_pops_read = False
         self._curiosity_left = float(self.rw.get("curiosity_cap", 0.0))
         self.lives_at_start = int(self.lives)
         self.lives_obs = int(self.lives)
@@ -208,21 +208,31 @@ class BaseEnv:
 
     # ---- pop counters ---------------------------------------------------------------------
     def sample_pops(self):
-        """Look at every tower's pop counter (so we can later judge each placement / upgrade by what it popped)."""
+        """Read every tower's pop counter once the game is over. During play the counters stay unread."""
         log = logging.getLogger("env")
         got, total = 0, 0
+        samples = []
         for tw in self.model.towers:
+            kind = self.model.counter_kind(tw)
+            if kind == "none":
+                # A support tower has no pop counter. Do not store a fabricated zero.
+                tw.pops = None
+                samples.append(self.model.tower_facts(tw, self.rounds_done))
+                continue
             try:
                 v = self._read_pops(tw.slot)
             except GameStateError as e:
                 log.warning("pop reading failed on slot %d: %s", tw.slot, e)
                 v = None
             if v is None:
+                samples.append(self.model.tower_facts(tw, self.rounds_done))
                 continue
             if tw.pops is not None and (v < tw.pops or v > 10 * tw.pops + 3000):
+                samples.append(self.model.tower_facts(tw, self.rounds_done))
                 continue          # counters only go up; anything else is a misread
             tw.pops, tw.pops_spent = v, tw.spent
             tw.pops_round = self.rounds_done + (1 if self.lives <= 0 else 0)    # the round we lost counts too
+            samples.append(self.model.tower_facts(tw, self.rounds_done))
             if self.model.is_income(tw):
                 log.info("income tower %s@%d: its counter reads %d (cash generated; %.1fx the $%d put into it)",
                          self.model.name(tw.t), tw.slot, v, v / max(1, tw.spent), tw.spent)
@@ -232,6 +242,8 @@ class BaseEnv:
             total += v
         log.info("pops sampled on %d/%d towers (total %d) at round %d", got, len(self.model.towers), total,
                  self.rounds_done)
+        from .dist.trace import note
+        note("pops", samples=samples)
         self._sample_hero_pops()
 
     def _sample_hero_pops(self):
@@ -261,28 +273,15 @@ class BaseEnv:
         return
 
     def _final_pops(self):
+        """Read the pop counters once, after the game has ended. Earlier observations stay as they were."""
         pc = self.cfg.get("pops") or {}
-        if not pc.get("enabled", True) or not self.model.towers:
+        if self._end_pops_read or not pc.get("enabled", True) or not self.model.towers:
             return
+        self._end_pops_read = True
         try:
             self._review_pops()
         except GameStateError as e:
             logging.getLogger("env").warning("final pop check failed: %s", e)
-
-    def _maybe_sample_pops(self):
-        pc = self.cfg.get("pops") or {}
-        if not pc.get("enabled", True) or not self.model.towers:
-            return
-        due = self.rounds_done % max(1, int(pc.get("every", 5))) == 0
-        low = (not self._low_sampled
-               and self.lives <= pc.get("low_lives_frac", 0.4) * self.cfg["game"]["start_lives"])
-        # A win ends on the Victory card, which has no Review Map to read the counters from (the Defeat screen has one), so the
-        # last look at the board is taken right before the last round is started.
-        final = not self._final_sampled and self.rounds_done >= int(self.model.max_round) - 1
-        if due or low or final:
-            self._low_sampled = self._low_sampled or low
-            self._final_sampled = self._final_sampled or final
-            self.sample_pops()
 
     def finish_episode(self):
         """Game over: learn from the last pop readings. Returns a short report for the notes."""
@@ -355,12 +354,8 @@ class BaseEnv:
         if getattr(self, "_startup_judged", False):
             return
         self._startup_judged = True
-        key = self.model.note_startup_lives(getattr(self, "lives_at_start", self.lives), lives_after)
-        self.dud_startup = key or ""
-        if key:
-            logging.getLogger("env").info(
-                "dud startup %s: lives %s -> %s after the first round, excluded from later games",
-                key, getattr(self, "lives_at_start", "?"), lives_after)
+        self.model.note_startup_lives(getattr(self, "lives_at_start", self.lives), lives_after)
+        self.dud_startup = ""
 
     def step(self, a):
         m = self.model
@@ -414,10 +409,9 @@ class BaseEnv:
                 reward = self._score_rounds(n_rounds, seen, won=(res["status"] == "victory"))
                 if res["status"] == "victory":
                     m.round_now = self.rounds_done
+                    self._final_pops()
                     done = True
                     info["status"] = "victory"
-                else:
-                    self._maybe_sample_pops()
 
         elif act[0] == "target":
             t = act[1]

@@ -33,20 +33,28 @@ _CAMO_ROUND = 33
 
 
 def apply_job_grades(env, agent, cfg, ended=True, type_eff=None):
-    """Book the grades. Returns (change in return, a one-line report).
+    """Report raw tower facts. Pop counts do not change the return.
 
-    `type_eff` is the tower notebook from before this game was folded in, so a
-    village is compared with the usual rate and not with a rate that already
-    includes tonight's towers. `ended` is false when training is stopped mid-game:
-    towers already on the board are still graded, but the game is not added to
-    the glue record and a death is not fined.
+    The score ledger already paid rounds, lives, and the win or loss.
     """
+    del agent, cfg, ended, type_eff
+    model = getattr(env, "model", None)
+    if model is None:
+        return 0.0, ""
+    bits = []
+    for tw in model.towers:
+        fact = model.tower_facts(tw, getattr(env, "rounds_done", model.round_now))
+        pops = "unknown" if fact["pops"] is None else str(fact["pops"])
+        bits.append("%s@%d pops %s spent $%d owned %d" % (
+            fact["tower"], fact["slot"], pops, fact["total_spent"], fact["rounds_owned"]))
+    return 0.0, ("tower facts: " + "; ".join(bits)) if bits else ""
+
     from .rewardlog import pretty, stored_return, touch
     model = env.model
     rw = cfg.get("reward") or {}
     per = float(rw.get("grade_per_eff", 0.15))
     cap = float(rw.get("grade_cap", 20.0))
-    baseline = type_eff if type_eff is not None else model.k.type_eff
+    baseline = type_eff if type_eff is not None else getattr(model.k, "type_eff", {})
     bits = []
     total = 0.0
     # Read every click's stored return before any grade is added, so the stats line can show old + reward = new.

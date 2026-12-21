@@ -1202,7 +1202,7 @@ def forget_big_slot_stats(runs_dir, run, first_big):
     except (OSError, ValueError):
         return 0
     gone = 0
-    for key in ("slot_fail", "slot_eff", "slot_dead", "space_off", "path_closed", "combo_eff"):
+    for key in ("slot_fail", "slot_dead", "space_off", "path_closed"):
         d = k.get(key)
         if not isinstance(d, dict):
             continue

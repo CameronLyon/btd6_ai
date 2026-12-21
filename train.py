@@ -108,14 +108,8 @@ def pop_lessons(env, agent, cfg, ended=True):
     pops_report = env.finish_episode()
     notes = []
     model = getattr(env, "model", None)
-    if ended and model is not None and hasattr(model, "ban_zero_pops"):
-        banned = model.ban_zero_pops()
-        if banned:
-            notes.append("banned for 0 pops (that tower, that slot): " + ", ".join(banned))
-            logging.getLogger("train").info("placement bans: %s", ", ".join(banned))
-    dud = getattr(env, "dud_startup", "") or ""
-    if dud:
-        notes.append("dud startup excluded: %s" % dud)
+    if model is not None:
+        model.k.drop_retired()
     mismatches = list(getattr(env, "target_mismatches", None) or [])
     if mismatches:
         shown = ", ".join("%s@%d believed %s, screen %s" % (
@@ -288,8 +282,8 @@ def run_episode(env, agent, cfg, stop, max_steps=3000, verbose=False, session=No
 
 
 def _learn_from_stopped_game(env, agent, cfg, log):
-    """The bot was stopped in the middle of a game: it never reaches the end-of-game pop check, so everything the pop
-    counters showed at the last reading (every 5 rounds) would be thrown away. Learn from it now."""
+    """The bot was stopped in the middle of a game: it never reaches the end-of-game pop check.
+    Report whatever readings are already on the towers. Rounds themselves do not scan pops."""
     try:
         if not getattr(env, "model", None) or not env.model.towers or env.rounds_done < 2:
             return
@@ -375,19 +369,15 @@ def seed_run_from(src_dir, dst_dir, log, n_towers, fresh_slots=False):
         with open(sk, encoding="utf-8") as f:
             k = json.load(f)
         k["upg_fail"] = {}       # 'failures' recorded while a tower panel covered the slots were misclicks
-        k["type_streak"] = {}
         k["place_cost"] = {}     # prices differ without Monkey Knowledge (CHIMPS): measure them again
         k["upg_cost"] = {}
         k["action_visits"] = {}  # which actions were tried is this map's own record, not the foundation's
+        from btd6ai.buildmodel import RETIRED_KNOWLEDGE
+        for key in RETIRED_KNOWLEDGE:
+            k.pop(key, None)
         if fresh_slots:                  # another map: slot numbers mean other places there
-            k["slot_eff"] = {}
-            k["combo_eff"] = {}
             k["slot_fail"] = {}
             k.pop("path_closed", None)   # (slot numbers of another map mean nothing here)
-            k.pop("hero_eff", None)
-            k.pop("open_rec", None)      # (per spot as well: the new run starts its own record - from its own log, if any)
-            k.pop("placement_bans", None)
-            k.pop("open_dud", None)
             k.pop("score_log", None)
         with open(os.path.join(dst_dir, "knowledge.json"), "w", encoding="utf-8") as f:
             json.dump(k, f, indent=1)
@@ -716,6 +706,7 @@ def train_session(args, cfg, stop, deadline, stage, completed=()):
         session = DistSession(args, cfg, stop, log, run_dir)
         session.bootstrap()
         session.adopt_published_layout(cfg)
+        session.apply_profile(cfg)
         log.info("Distributed mode (%s). This PC will not train or overwrite a local brain. %s",
                  session.connection, session.block_reason or "server cache is the brain")
     rng = np.random.default_rng(args.seed)
@@ -791,7 +782,7 @@ def train_session(args, cfg, stop, deadline, stage, completed=()):
                     shutil.copy2(model_path, model_path + ".before_slots")        # one-off backup of the brain as it was
                     if os.path.exists(replay_path):
                         shutil.copy2(replay_path, replay_path + ".before_slots")
-                if widen_for_slots(model_path, model_path, mdl.T, mdl.n_slots, mdl.SLOT0, mdl.slot_prior_matrix()):
+                if widen_for_slots(model_path, model_path, mdl.T, mdl.n_slots, mdl.SLOT0, None):
                     log.info("Saved brain widened for the slot actions (%d tower types x %d slots = %d new actions)",
                              mdl.T, mdl.n_slots, mdl.T * mdl.n_slots)
                     if not expanded and os.path.exists(replay_path) and widen_replay_for_slots(replay_path, replay_path,
@@ -929,6 +920,7 @@ def train_session(args, cfg, stop, deadline, stage, completed=()):
                 session.poll(env, agent)
                 if session.layout_mismatch(env):
                     session.adopt_published_layout(cfg)
+                    session.apply_profile(cfg)
                     env.model = BuildModel(cfg, knowledge, rng)
                     env.n_actions = env.model.n_actions
                     env.obs_dim = env.model.obs_dim

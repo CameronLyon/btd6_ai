@@ -393,7 +393,7 @@ def learned_summary(knowledge, limit=8):
             "open_dud": getattr(knowledge, "open_dud", None) or {},
             "games": getattr(knowledge, "games", None) or {},
         }
-    lines = ["This network does not store an equation. These are the records it has kept."]
+    lines = ["Scores come from rounds, lives, and the win or loss. Tower pops are recorded as facts."]
     games = knowledge.get("games") or {}
     if isinstance(games, dict) and games.get("n"):
         lines.append("Games recorded: %s." % games.get("n"))
@@ -407,20 +407,9 @@ def learned_summary(knowledge, limit=8):
                 lines.append("  " + str(row))
     else:
         lines.append("No finished-game scores saved yet.")
-    bans = knowledge.get("placement_bans") or {}
-    if isinstance(bans, dict) and bans:
-        keys = sorted(bans)[:limit]
-        extra = "" if len(bans) <= limit else " and %d more" % (len(bans) - limit)
-        lines.append("Banned placements (tower and slot): %s%s." % (", ".join(keys), extra))
-    else:
-        lines.append("No placements banned for 0 pops yet.")
-    duds = knowledge.get("open_dud") or {}
-    if isinstance(duds, dict) and duds:
-        keys = sorted(duds)[:limit]
-        extra = "" if len(duds) <= limit else " and %d more" % (len(duds) - limit)
-        lines.append("Startups excluded after round 1 moved the life total: %s%s." % (", ".join(keys), extra))
-    else:
-        lines.append("No startups excluded yet.")
+    prices = knowledge.get("place_cost") or {}
+    if isinstance(prices, dict) and prices:
+        lines.append("Measured placement prices: %d." % len(prices))
     return "\n".join(lines)
 
 

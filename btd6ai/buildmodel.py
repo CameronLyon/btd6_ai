@@ -33,12 +33,19 @@ MERGER = "beast_handler"
 
 # Tab cycles an ordinary tower through these four. The per-tower observation stores the index.
 TARGET_ORDER = ("First", "Last", "Close", "Strong")
-# Glue, Village, and Banana Farm do not contribute pops, so a reading of 0 never bans them.
+# Glue, Village, and Banana Farm do not contribute pops. Their counters stay unknown unless a real reading exists.
 POP_EXEMPT = ("glue_gunner", "monkey_village", "banana_farm")
-# Fixed board the network reads: one record per tower, in the order they were placed.
-# 16 covers the 15-tower cap plus one tower that does not use the cap (the hero).
+# Legacy board: 16 records. The v2 board holds 64 records and two age channels each.
 BOARD_SLOTS = 16
 TOWER_FEATS = 13
+V2_BOARD_SLOTS = 64
+# Retired performance tables. Old files may still contain them; they are ignored and not saved again.
+RETIRED_KNOWLEDGE = (
+    "type_eff", "slot_eff", "path_eff", "build_eff", "combo_eff", "hero_eff",
+    "open_rec", "open_exact", "open_dud", "placement_bans", "glue_rec", "glue_base",
+    "type_streak", "type_last_game",
+)
+PRICE_KEYS = ("place_cost", "upg_cost")
 
 
 class Tower:
@@ -69,54 +76,34 @@ class Tower:
 
 class Knowledge:
     """Things the bot figures out about the game and remembers across episodes AND restarts."""
-    KEYS = ("place_cost", "slot_fail", "type_streak", "disabled", "upg_cost", "upg_fail",
-            "slot_eff", "type_eff", "path_eff", "build_eff", "type_last_game", "games", "click_dy", "slot_dead", "space_off", "open_rec", "open_exact", "path_closed", "hero_eff", "combo_eff",
-            "action_visits", "glue_rec", "glue_base", "hero_trained",
-            "placement_bans", "open_dud", "score_log")
+    KEYS = ("place_cost", "slot_fail", "disabled", "upg_cost", "upg_fail",
+            "games", "click_dy", "slot_dead", "space_off", "path_closed",
+            "action_visits", "hero_trained", "score_log")
 
     def __init__(self, path=None):
         self.path = path
         self.place_cost = {}     # tower name -> measured price
         self.slot_fail = {}      # "name|slot" -> failed placements with nothing nearby
-        self.type_streak = {}    # tower name -> consecutive blameless placement failures
         self.disabled = {}       # tower name -> why it was switched off
         self.upg_cost = {}       # "name|path|tier" -> measured price
         self.upg_fail = {}       # "name|path|tier" -> [fail count, highest money it failed at]
-        # what the pop counters taught us: smoothed pops per $1000 spent per round owned, plus sample count
-        self.slot_eff = {}       # "name|slot" -> [eff, n]
-        self.type_eff = {}       # name -> [eff, n]
-        self.path_eff = {}       # "name|path" -> [eff, n]   (towers that use that upgrade path)
-        # the exact upgrade, crosspath included: "name|2-0-4" (top-middle-bottom) -> [eff, n]
-        self.build_eff = {}
-        # tower + spot + upgrade path as ONE value: "name|slot|path" (path = the tower's main path 0/1/2, "-" = never upgraded) -> [eff, n]
-        self.combo_eff = {}
-        self.type_last_game = {}  # tower name -> number of the last game it was bought (or tried) in
         self.games = {}          # {"n": games started so far, across restarts}
         self.click_dy = {}       # "name|slot" -> how many px above the slot point the click must land to select that tower
         self.space_off = {}      # "slot" -> [dx, dy] click offset that placed a tower on that tower space
         self.path_closed = {}    # "name|slot|path" -> refusals of that path's first upgrade with the money in hand (a Beast Handler's
         #                          water path with no water in range of that slot: never tried there again)
-        self.hero_eff = {}       # "slot" -> [Silas's share of the board's pops when he stood there, games]
         self.slot_dead = {}      # "slot" -> games in which two different tower types were both refused there (3 = never offered again)
-        # The opening (everything bought before the first round starts) judged by what came of it: did the game get past the
-        # first rounds? "name|slot" and "name|slot+name|slot" (the two sorted by name) -> [games that got past them, games].
-        self.open_rec = {}
-        # Whole openings (every tower bought before the first round, with its slot): "a|1+b|2" -> [games that got past, games].
-        # One that has lost and never once got past is not played again (BuildModel.opening_blocked).
-        self.open_exact = {}
         self.action_visits = {}   # {"n": action count, "counts": {"action index": times tried on this map}}
-        self.glue_rec = {}        # "slot|path" -> {n, rounds, past} for on-track glues of that shape
-        self.glue_base = {}       # {n, rounds, past} over every finished game, glue or not
-        self.hero_trained = ""    # which hero's scores this brain has been learning
-        # "name|slot" -> {n, ...}: that tower type is banned from that exact slot after ending a game on 0 pops.
-        self.placement_bans = {}
-        # Startup key -> {n, start, after}. A startup is the towers bought before the first round
-        # (the same "name|slot" set as open_exact; an empty board is "none"). It is recorded when
-        # lives after that first round differ from the lives the game started with.
-        self.open_dud = {}
+        self.hero_trained = ""    # which hero this brain has been set up for
         self.score_log = []       # recent game totals, oldest first, so a display can show how the scores moved
+        self.drop_retired()
         if path and os.path.exists(path):
             self.load()
+
+    def drop_retired(self):
+        """Forget performance tables even if an old file or an old object still carries them."""
+        for key in RETIRED_KNOWLEDGE:
+            setattr(self, key, {} if key != "type_last_game" else {})
 
     def load(self):
         with open(self.path, "r", encoding="utf-8") as f:
@@ -130,14 +117,7 @@ class Knowledge:
                 setattr(self, k, v if isinstance(v, list) else [])
             else:
                 setattr(self, k, d.get(k, {}))
-        if "open_rec" not in d or "open_exact" not in d:     # first start with this feature: rebuild from the run's own log
-            try:
-                rec, exact = openbook.rebuild_from_log(os.path.join(os.path.dirname(self.path), "train.log"))
-                if "open_rec" not in d:
-                    self.open_rec = rec
-                self.open_exact = exact
-            except Exception as e:      # (a log that cannot be read just means an empty record)
-                logging.getLogger("env").warning("could not rebuild the opening record from the log: %s", e)
+        self.drop_retired()
 
     def note_score(self, row):
         """Remember one finished game's score. The list stays short so the file does not grow without limit."""
@@ -232,10 +212,15 @@ class BuildModel:
         # The per-tower board is appended after the bloon flags, so an older brain keeps every input it had.
         # Each record is one tower: where it stands, its pops, what it cost, the round it was placed,
         # its targeting, and its three upgrade paths. Empty slots stay zero.
-        self.board_slots = BOARD_SLOTS
+        # Until the server advertises v2 the board stays 16 records and the observation stays 392.
+        obs = cfg.get("observation") if isinstance(cfg.get("observation"), dict) else {}
+        want_v2 = int(obs.get("obs_dim") or 0) == 1144
+        self.board_slots = V2_BOARD_SLOTS if want_v2 else BOARD_SLOTS
         self.tower_feats = TOWER_FEATS
-        self.board_dim = BOARD_SLOTS * TOWER_FEATS
-        self.obs_dim = 7 + 5 * self.T + self.n_target + self.n_threat + self.board_dim
+        self.age_channels = bool(want_v2)
+        self.board_dim = self.board_slots * TOWER_FEATS
+        self.age_dim = self.board_slots * 2 if self.age_channels else 0
+        self.obs_dim = 7 + 5 * self.T + self.n_target + self.n_threat + self.board_dim + self.age_dim
         self.max_round = g["max_round"]
         self.start_lives = g["start_lives"]
         self.cost_mult = g["cost_mult"]
@@ -264,7 +249,8 @@ class BuildModel:
         # hard cap on how many towers the bot buys per game (the hero is not counted); 0 = no cap
         self.max_towers = int(ep.get("max_towers", 15))
         # new-type trial: by `trial_by` the board must hold a tower type that was not bought in the last `trial_gap` games
-        self.trial_on = bool(ep.get("trial_new_type", True))
+        self.trial_on = False          # forced trials from earlier games are retired
+        self.fail_streak = {}          # consecutive placement failures this session; not a saved score
         self.trial_gap = int(ep.get("trial_gap_games", 10))
         self.trial_from = int(ep.get("trial_from_round", 14))          # from here on the bot saves for it
         self.trial_by = int(ep.get("trial_by_round", 20))
@@ -330,60 +316,15 @@ class BuildModel:
         return (rows, last) if rows else None
 
     def begin_game(self):
-        """Call once per game, after reset(): counts the game and picks this game's trial tower - a type that was not
-        bought in the last `trial_gap` games, so the bot gets to find out whether it likes it."""
-        last = self.k.type_last_game
-        seeded = int(self.k.games.get("seeded", 0))
-        if seeded < 2:
-            hist = self._episode_history()
-            if hist:
-                # exact history: game numbers become episode numbers, and a type was last used in the last episode that
-                # ended with it on the board (the earlier guess marked every type ever bought as "used last game")
-                rows, ep_last = hist
-                recorded = {nm: v for nm, v in last.items() if v >= 2}    # bought since the guess: in games not logged yet
-                last.clear()
-                known = {self.name(t) for t in range(self.T)}
-                for nm, e in ep_last.items():
-                    if nm in known:
-                        last[nm] = e
-                for nm in recorded:
-                    last[nm] = rows
-                self.k.games["n"] = rows
-                self.k.games["seeded"] = 2
-                logging.getLogger("env").info("trial history rebuilt from episodes.csv (%d games): %s", rows, ", ".join(
-                    "%s %d ago" % (nm, rows + 1 - v) for nm, v in sorted(last.items(), key=lambda x: x[1])[:6]))
-            elif not seeded:
-                # first game with this memory: nothing says which towers were used before, but every type with a measured
-                # price (or pop record) has been bought at some point - count those as "just used", so the first thing it
-                # buys is not mistaken for a type it had not touched for ten games
-                self.k.games["seeded"] = 1
-                known = {self.name(t) for t in range(self.T)}
-                for nm in list(self.k.place_cost) + list(self.k.type_eff):
-                    if nm in known:
-                        last.setdefault(nm, int(self.k.games.get("n", 0)))
+        """Call once per game, after reset(): counts the game. No tower is forced from earlier results."""
         n = int(self.k.games.get("n", 0)) + 1
         self.k.games["n"] = n
         self.game_no = n
-        self.fresh = {self.name(t) for t in range(self.T)
-                      if self.usable(t) and n - last.get(self.name(t), -10 ** 9) > self.trial_gap}
+        self.k.drop_retired()
+        self.fresh = set()
         self.trial_t, self.trial_done, self.trial_active, self.trial_fails = None, True, False, 0
         self.trial_placed, self.trial_dropped, self.trial_upgrades = None, False, 0
-        if not self.trial_on or not self.fresh:
-            return
-        cands = [t for t in range(self.T)
-                 if self.name(t) in self.fresh and self.place_cost(t) <= self.trial_max_price and self.free_slots(t)
-                 and self.name(t) not in self.trial_exclude
-                 and not self.towers_cfg[t].get("once")]            # a hero is bought by choice, never as the forced trial
-        if not cands:
-            return
-        oldest = min(last.get(self.name(t), -10 ** 9) for t in cands)       # never bought beats long ago
-        pool = [t for t in cands if last.get(self.name(t), -10 ** 9) == oldest]
-        self.trial_t = int(self.rng.choice(pool))
-        self.trial_done = False
-        self._reserve_for_trial()
-        logging.getLogger("env").info("new-type trial: a type not bought in the last %d games must be on the board by round %d - "
-                                      "if the bot picks none itself it is made to buy %s (slot %s is kept free for it)",
-                                      self.trial_gap, self.trial_by, self.name(self.trial_t), self.reserved_slot)
+        self.reserved_slot = None
 
     def _reserve_for_trial(self):
         """Keep one slot the trial tower can really use free of everything else (the 2 water spots of a map go to subs
@@ -472,14 +413,8 @@ class BuildModel:
         return divmod(int(a) - self.SLOT0, self.n_slots)
 
     def buy_slots(self, t):
-        """The slots the network may buy tower type t on right now: every free slot of that type. Before the first round a slot that
-        would complete a whole opening that has already lost and never got past the first rounds is left out (unless that leaves
-        nothing), so a known losing opening is never repeated."""
-        free = self.free_slots(t)
-        if not self.started:
-            allowed = [s for s in free if not self.opening_blocked(t, s)]
-            return allowed or free
-        return free
+        """The slots the network may buy tower type t on right now: every technically free slot of that type."""
+        return self.free_slots(t)
 
     def _mark_buy(self, m, t):
         if self.slot_pick:
@@ -587,9 +522,7 @@ class BuildModel:
                 and s not in self.taken and (t, s) not in self.ep_bad and s not in self.ep_dead
                 and self._space_ok(t, s)
                 and self.k.slot_dead.get(str(s), 0) < self.SLOT_DEAD_GAMES
-                and not (t != self.trial_t and self.in_trial_zone(s))      # kept for the trial tower
-                and self.k.slot_fail.get(f"{n}|{s}", 0) < 2
-                and f"{n}|{s}" not in self.k.placement_bans]
+                and self.k.slot_fail.get(f"{n}|{s}", 0) < 2]
 
     def hud_rounds_done(self):
         """HUD rounds played so far (a game that starts at round 3 has played round 2 before its first action)."""
@@ -628,28 +561,9 @@ class BuildModel:
         return money >= self.commit_cost(t) and bool(self.free_slots(t))
 
     def slot_score(self, t, s):
-        """Expected pops per $1000 per round for tower type t on slot s. Spots never tried count as an average spot
-        for that type (slightly favouring the hand-ordered earlier slots); measured spots are shrunk toward that."""
-        n = self.name(t)
-        te = self.k.type_eff.get(n)
-        base = te[0] if te else 1.0
-        prior = base * (1.0 - 0.015 * s)
-        if self.slot_kind[s] == "water" and self.towers_cfg[t].get("amphibious"):
-            # Mermonkey / Ice Monkey also stand on water. The water slots are the LAST in the list, so the late-place penalty above
-            # kept them below every land slot and neither tower was ever tried there (12 buys in one run, all on land): no penalty,
-            # so exploration reaches them, and the Mermonkey (x1.35 range in water) starts a little ahead. What the towers pop there
-            # then decides, like everywhere else.
-            prior = base * (1.1 if n == "mermonkey" else 1.0)
-        if self.slot_big[s]:
-            prior = base * 1.1             # picked for reach and room: no penalty for its late place in the list
-        if self.slot_gate[s] is not None or self.slot_cat[s]:
-            # a tower space: no penalty for its late place in the list, and it carries a buff (attack speed, discount, damage
-            # or pierce) and sits right beside the lane
-            prior = base * 1.25
-        e = self.k.slot_eff.get(f"{n}|{s}")
-        if not e:
-            return prior
-        return (e[1] * e[0] + prior) / (e[1] + 1)
+        """Neutral slot order. Pop results are not a score."""
+        del t
+        return -float(s)
 
     # ---- the opening: what was bought before the first round, and how the game went
     def _open_rate(self, key, prior=None):
@@ -660,15 +574,9 @@ class BuildModel:
         return (ok + self.open_prior_n * p0) / (n + self.open_prior_n), n
 
     def opening_score(self, t, s):
-        """How well tower type t on slot s has worked as part of an opening: its own record, and - once something is already
-        standing - the record of that exact pair (the pair's record leans on the single one until it has games of its own)."""
-        key = f"{self.name(t)}|{s}"
-        single, _ = self._open_rate(key)
-        prev = [tw for tw in self.towers if tw.opening]
-        if not prev:
-            return single
-        rates = [self._open_rate(openbook.pair_key(f"{self.name(tw.t)}|{tw.slot}", key), prior=single)[0] for tw in prev]
-        return sum(rates) / len(rates)
+        """Openings are not scored from earlier results."""
+        del t, s
+        return 0.0
 
     def opening_key(self, extra=None):
         """The startup: every tower bought before the first round, with its slot. Order does not matter."""
@@ -680,85 +588,31 @@ class BuildModel:
         return "+".join(sorted(keys))
 
     def opening_blocked(self, t, s):
-        """True when this placement would rebuild a startup that changed the life total on round 1,
-        or a whole opening that has already lost and never got past the first rounds."""
-        key = self.opening_key(f"{self.name(t)}|{s}")
-        if key and self.k.open_dud.get(key):
-            return True
-        if self.open_repeat_limit <= 0:
-            return False
-        rec = self.k.open_exact.get(key)
-        return bool(rec) and rec[0] == 0 and rec[1] >= self.open_repeat_limit
+        """Openings are not blocked from earlier results."""
+        del t, s
+        return False
 
     def note_startup_lives(self, start, after):
-        """Call once the first round has been played. A life total that moved (down or up) retires that startup.
-
-        The startup is the towers standing before that round. An empty board is stored as "none", and the
-        next game is then asked to place something before it presses start, when it can afford to.
-        """
-        if int(start) == int(after):
-            return ""
-        key = self.opening_key() or "none"
-        rec = dict(self.k.open_dud.get(key) or {})
-        rec["n"] = int(rec.get("n", 0)) + 1
-        rec["start"] = int(start)
-        rec["after"] = int(after)
-        self.k.open_dud[key] = rec
-        from .dist.trace import note
-        note("startup", key=key, start=int(start), after=int(after))
-        return key
+        """A life change on the first round is recorded by the score ledger, not as a ban."""
+        del start, after
+        return ""
 
     def _pick_opening_slot(self, t, free):
-        allowed = [s for s in free if not self.opening_blocked(t, s)]
-        skipped = len(free) - len(allowed)
-        if not allowed:                      # (never leave the bot with nowhere to put the tower)
-            allowed, skipped = free, 0
-        by_pops = sorted(allowed, key=lambda s: -self.slot_score(t, s))
-        ranked = sorted(by_pops, key=lambda s: -self.opening_score(t, s))    # (stable: ties keep the pops order)
-        pick = ranked[0]
-        if self.rng.random() < self.open_explore_prob:
-            fresh = []
-            for s in by_pops:
-                rate, n = self._open_rate(f"{self.name(t)}|{s}")
-                if n < self.open_min_tries and not (n >= 2 and rate < self.open_bad_rate):
-                    fresh.append(s)
-            if fresh:
-                pick = int(self.rng.choice(fresh[: self.explore_top]))
-        rate, n = self._open_rate(f"{self.name(t)}|{pick}")
-        logging.getLogger("env").info("opening: %s -> slot %d (this spot got past the opening in %.0f%% of %d games; with the "
-                                      "tower(s) already down: %.0f%%)%s", self.name(t), pick, 100 * rate, n,
-                                      100 * self.opening_score(t, pick),
-                                      (" - %d spot(s) skipped: that exact opening already failed" % skipped) if skipped else "")
-        return pick
+        del t
+        return int(free[0])
 
     def pick_slot(self, t):
+        """Fallback slot when the network does not name one: published order, or a random free slot."""
         free = self.free_slots(t)
         if not free:
             return None
-        if not self.started:
-            return self._pick_opening_slot(t, free)
-        ranked = sorted(free, key=lambda s: -self.slot_score(t, s))     # stable: no data -> original slot order
-        if self.rng.random() < self.explore_prob:
-            return int(self.rng.choice(ranked[: self.explore_top]))
-        return ranked[0]
+        if self.rng.random() < self.explore_prob and len(free) > 1:
+            return int(self.rng.choice(free))
+        return int(free[0])
 
     def learn_opening(self, lost=False):
-        """End of a game: the towers bought before its first round get a point if the game got past the first rounds, singly
-        and pair by pair (a pair counts the same whichever tower was bought first). A game cut short by the stop key within those rounds says nothing and is not counted.
-        Returns a short line for the notes ('' if there was no opening to judge)."""
-        op = [tw for tw in self.towers if tw.opening]
-        got_past = self.round_now > self.early_loss_rounds
-        if not op or not (lost or got_past):
-            return ""
-        keys = [f"{self.name(tw.t)}|{tw.slot}" for tw in op[:4]]
-        rec = self.k.open_rec
-        for key in keys + [openbook.pair_key(a, b) for i, a in enumerate(keys) for b in keys[i + 1:]]:
-            ok, n = rec.get(key, [0, 0])
-            rec[key] = [ok + (1 if got_past else 0), n + 1]
-        whole = "+".join(sorted(f"{self.name(tw.t)}|{tw.slot}" for tw in op))      # the opening as a whole
-        ok, n = self.k.open_exact.get(whole, [0, 0])
-        self.k.open_exact[whole] = [ok + (1 if got_past else 0), n + 1]
-        return " | opening %s: %s" % (" + ".join(keys), "got past it" if got_past else "lost within the first rounds")
+        del lost
+        return ""
 
     SELECT_FAILS_BEFORE_SKIP = 2        # unreachable this many times in a row: leave it alone for a few rounds
     SKIP_ROUNDS = 5
@@ -814,17 +668,8 @@ class BuildModel:
         seed = self.place_cost_seed(t)
         if not self.table_knows(t) and 0.6 * seed <= cost <= 1.6 * seed:      # a table price is not re-learnt from the money counter
             self.k.place_cost[self.name(t)] = int(cost)
-        self.k.type_streak[self.name(t)] = 0
+        self.fail_streak[self.name(t)] = 0
         self.k.slot_fail.pop(f"{self.name(t)}|{slot}", None)
-        if self.game_no:
-            self.k.type_last_game[self.name(t)] = self.game_no
-        if self.trial_pending() and self.name(t) in self.fresh:
-            self.trial_done = True               # a fresh type is on the board (the trial tower or one it picked itself)
-            self.trial_active = False
-            self.trial_placed = self.name(t)
-            logging.getLogger("env").info("new-type trial done: %s is on the board%s", self.name(t),
-                                          "" if self.trial_t is None or self.name(t) == self.name(self.trial_t) else
-                                          " (it counts as well as %s: any type not bought lately does)" % self.name(self.trial_t))
         from .dist.trace import note
         note("place_ok", tower=self.name(t), tower_id=len(self.towers) - 1, slot=int(slot),
              cost=int(cost), round=int(self.round_now), upgrades=list(tw.tiers))
@@ -844,53 +689,21 @@ class BuildModel:
         return tot / n if n else None
 
     def hero_slot_order(self):
-        """(slots to try in order, why): where Silas goes. The spots he can stand on are the free ordinary land slots; they are
-        ranked by what the towers popped there, and the best HERO_POOL are tried one after another (a spot he has not stood on
-        yet comes first now and then: hero_explore_prob) - from then on he goes to the spot where he took the biggest share of the
-        board's pops. The old rule was 'the first free slot', so his spot was never chosen."""
+        """(slots to try in order, why): free ordinary land slots in published order."""
         pool = [s for s in range(self.n_slots)
-                if s not in self.taken and not self.in_trial_zone(s) and self.slot_kind[s] == "land" and not self.slot_big[s]
+                if s not in self.taken and self.slot_kind[s] == "land" and not self.slot_big[s]
                 and self.slot_gate[s] is None and not self.slot_cat[s] and s not in self.ep_dead
                 and self.k.slot_dead.get(str(s), 0) < self.SLOT_DEAD_GAMES]
         if not pool:
             return [], "no free spot"
-        pri = {s: (self._slot_prior(s) or 0.0) for s in pool}
-        top = sorted(pool, key=lambda s: (-pri[s], s))[: max(1, self.hero_pool)]
-        tried = [s for s in top if self.k.hero_eff.get(str(s))]
-        fresh = [s for s in top if s not in tried]
-        best = sorted(tried, key=lambda s: (-self.k.hero_eff[str(s)][0], s))
-        explore = bool(fresh) and (not best or self.rng.random() < self.hero_explore_prob)
-        if explore:
-            first, why = fresh[0], "a spot he has not stood on yet (%d of %d tried)" % (len(tried), len(top))
-        else:
-            first = best[0]
-            why = "his best spot so far: %.0f%% of the board's pops over %d game(s)" % (
-                100 * self.k.hero_eff[str(first)][0], self.k.hero_eff[str(first)][1])
-        rest = [s for s in best + fresh if s != first] + [s for s in pool if s not in top]
-        return [first] + rest, why
+        return pool, "published slot order"
 
     def learn_hero(self, slot, hero_pops, placed_round, last_round, min_rounds=2):
-        """End of a game: Silas's share of all the pops (his and the towers') where he stood goes into hero_eff[slot]. Returns a
-        short note. Nothing is learned if his counter was never read, he stood less than min_rounds rounds, or fewer than half
-        of the towers have a reading (the share would mean nothing)."""
-        if slot is None or hero_pops is None or placed_round is None or last_round is None:
+        """Hero pops stay a raw reading. They are not turned into a placement score."""
+        del placed_round, last_round, min_rounds
+        if slot is None or hero_pops is None:
             return ""
-        if last_round - placed_round < min_rounds:
-            return ""
-        read = [tw.pops for tw in self.towers if tw.pops is not None and not self.is_income(tw)]
-        if not self.towers or len(read) * 2 < len([tw for tw in self.towers if not self.is_income(tw)]) or not read:
-            return ""
-        share = hero_pops / float(hero_pops + sum(read)) if hero_pops + sum(read) > 0 else 0.0
-        key = str(slot)
-        old = self.k.hero_eff.get(key)
-        if old:
-            n = min(old[1] + 1, 1000)
-            self.k.hero_eff[key] = [round(old[0] + max(self.hero_alpha, 1.0 / n) * (share - old[0]), 4), n]
-        else:
-            self.k.hero_eff[key] = [round(share, 4), 1]
-        from .dist.trace import note
-        note("hero", slot=int(slot), pops=int(hero_pops), share=round(share, 4))
-        return " | Silas@%d: %d pops, %.0f%% of the board's pops" % (slot, hero_pops, 100 * share)
+        return " | hero@%d: %d pops" % (int(slot), int(hero_pops))
 
     def rescan_wanted(self, scanned):
         """Tower types that were refused somewhere and have no tower-specific scan of this map yet (`scanned` = names that have
@@ -921,21 +734,13 @@ class BuildModel:
         if len(ft) == 2:
             self.ep_dead.add(slot)
             self.k.slot_dead[str(slot)] = self.k.slot_dead.get(str(slot), 0) + 1
-        if self.trial_pending() and t == self.trial_t:
-            self.trial_fails += 1
-            if self.game_no:
-                self.k.type_last_game[self.name(t)] = self.game_no     # it was tried: someone else gets the next trial
-            if self.trial_fails >= self.trial_max_fails:
-                self.trial_done, self.trial_active, self.trial_dropped = True, False, True
-                logging.getLogger("env").warning("new-type trial dropped (%s): placing it failed %d times",
-                                                 self.name(t), self.trial_fails)
         if self._tower_near(slot):
             return  # probably blocked by a neighbour this episode - don't blame the spot or the hotkey
         n = self.name(t)
         key = f"{n}|{slot}"
         self.k.slot_fail[key] = self.k.slot_fail.get(key, 0) + 1
-        self.k.type_streak[n] = self.k.type_streak.get(n, 0) + 1
-        if self.k.type_streak[n] >= 8 and n not in self.k.disabled:
+        self.fail_streak[n] = self.fail_streak.get(n, 0) + 1
+        if self.fail_streak[n] >= 8 and n not in self.k.disabled:
             self.k.disabled[n] = "8 failed placements in a row - wrong hotkey, or not unlocked?"
 
     # ------------------------------------------------------------------ upgrades
@@ -1229,108 +1034,59 @@ class BuildModel:
         return bool(self.towers_cfg[tw.t].get("income"))
 
     def tier5_rewards(self, rw):
-        """[(tower, raw score, reward)] for the end of a game: every tower that has a path at tier 5 AND a cross path of at
-        least `tier5_end_cross_min` tiers (a 5-2-0) is scored  raw = its pops  (as of its last counter reading: no rounds
-        factor, no division by what it cost), and paid  reward = tier5_end_coef x raw / tier5_end_scale  (no cap: the better the
-        tower, the more it pays; the scale says how many pops are worth one unit). Towers that never pop by design, towers
-        whose beast was merged away and towers never read get nothing (an income tower is scored on its cash counter)."""
-        coef = float(rw.get("tier5_end_coef", 0.0))
-        if coef <= 0:
-            return []
-        scale = max(float(rw.get("tier5_end_scale", 20.0)), 1e-9)
-        cross = int(rw.get("tier5_end_cross_min", 2))
-        out = []
-        for tw in self.towers:
-            if tw.t5_round is None or max(tw.tiers) < 5 or sorted(tw.tiers, reverse=True)[1] < cross:
-                continue
-            if tw.pops is None or any(tw.merged) or (self.towers_cfg[tw.t].get("no_pops") and not self.is_income(tw)):
-                continue
-            raw = float(tw.pops)
-            out.append((tw, raw, coef * raw / scale))
-        return out
+        """Pop counts are not a reward. The score ledger is the only end-of-game payment."""
+        del rw
+        return []
+
+    def counter_kind(self, tw):
+        spec = self.towers_cfg[tw.t]
+        if spec.get("income"):
+            return "cash"
+        if spec.get("no_pops") or self.name(tw.t) in POP_EXEMPT:
+            return "none"
+        return "pops"
+
+    def tower_facts(self, tw, rounds_done=None):
+        """Raw facts for one tower as of this observation. Unknown pops stay unknown."""
+        rounds_done = self.round_now if rounds_done is None else int(rounds_done)
+        kind = self.counter_kind(tw)
+        known = tw.pops is not None and kind != "none"
+        owned = max(0, int(rounds_done) - int(tw.placed_round))
+        read_age = None
+        if known:
+            read_age = max(0, int(rounds_done) - int(tw.pops_round))
+        return {
+            "tower": self.name(tw.t),
+            "slot": int(tw.slot),
+            "tiers": [int(x) for x in tw.tiers],
+            "pops": int(tw.pops) if known else None,
+            "counter_kind": kind,
+            "total_spent": int(tw.spent),
+            "placed_round": int(tw.placed_round),
+            "observed_round": int(rounds_done),
+            "rounds_owned": owned,
+            "read_age": read_age,
+            "pops_known": known,
+        }
 
     def learn_pops(self, min_rounds=2, alpha=0.3, lost=False):
-        """Opening record first, then the pop readings (see _learn_pops); the report carries both."""
-        note = self.learn_opening(lost=lost)
-        rep = self._learn_pops(min_rounds=min_rounds, alpha=alpha, lost=lost)
-        if note:
-            rep = (rep or "") + note
-            self.last_pops_report = rep
-        return rep
+        """Report the raw readings. Nothing is folded into an effectiveness table."""
+        del min_rounds, alpha, lost
+        return self._learn_pops()
 
     def _learn_pops(self, min_rounds=2, alpha=0.3, lost=False):
-        """End of a game: turn each tower's last pop reading into 'pops per $1000 per round owned' and fold it
-        into the long-term per-slot / per-type / per-path averages. Returns a one-line report for the notes.
-        `lost` = the game was lost: the reading then includes the round that was lost, so a tower that stood through the whole
-        of that one round counts for the SPOT it stood on (slot_eff only - one round says little about the tower type or path).
-        Without this a bot that loses in the first round (CHIMPS, 1 life) never learned which spots pop nothing."""
-        rows, cash, short = [], [], []
-        # A game lost within its first rounds counts hard against the exact spots used: a reading of "26 pops" looks like an
-        # ordinary tower, yet the opening it was part of lost the game (seen live: the same Tack Shooter on slot 2 and
-        # Desperado on slot 5 lost round one six games in a row, because their pops looked average and nothing moved them).
-        early_loss = bool(lost) and self.round_now <= self.early_loss_rounds
+        del min_rounds, alpha, lost
+        rows = []
         for tw in self.towers:
-            if tw.pops is None or tw.pops_spent <= 0 or (self.towers_cfg[tw.t].get("no_pops") and not self.is_income(tw)):
-                continue          # (a Village / Glue Gunner never pops: a reading of 0 says nothing about its spot; a farm's
-                                  # counter is cash, which is learned below like pops)
-            owned = tw.pops_round - tw.placed_round
-            only_spot = False
-            if owned < min_rounds:
-                if not (lost and owned >= 1) or self.is_income(tw):
-                    continue      # too new for its count to say anything
-                only_spot = True
-            eff = tw.pops / (tw.pops_spent / 1000.0) / max(1, owned)
-            n = self.name(tw.t)
-
-            def upd(d, key, v=None):
-                v = eff if v is None else v
-                old = d.get(key)
-                if old is None:
-                    d[key] = [round(v, 3), 1]
-                else:
-                    cnt = old[1] + 1
-                    al = max(alpha, 1.0 / cnt)
-                    d[key] = [round(old[0] + al * (v - old[0]), 3), min(cnt, 1000)]
-            if early_loss:
-                eff_slot = eff * self.early_loss_factor
-                key = f"{n}|{tw.slot}"
-                old_e = self.k.slot_eff.get(key)
-                if old_e is None:
-                    self.k.slot_eff[key] = [round(eff_slot, 3), 1]
-                else:
-                    cnt = old_e[1] + 1
-                    self.k.slot_eff[key] = [round(old_e[0] + max(alpha, 1.0 / cnt) * (eff_slot - old_e[0]), 3), min(cnt, 1000)]
-            else:
-                upd(self.k.slot_eff, f"{n}|{tw.slot}")
-            if only_spot:
-                short.append((tw.pops, tw))
-                continue
-            upd(self.k.type_eff, n)
-            tiers = "-".join(str(int(x)) for x in tw.tiers)
-            upd(self.k.build_eff, "%s|%s" % (n, tiers))
-            for p in range(3):
-                if tw.tiers[p] > 0:
-                    upd(self.k.path_eff, f"{n}|{p}")
-            # the same reading for the three things together: this tower type, on this spot, taken down this path
-            # (a game lost in its first rounds counts for its spots at a fraction, as slot_eff does)
-            upd(self.k.combo_eff, self.combo_key(n, tw.slot, tw.tiers), eff * self.early_loss_factor if early_loss else eff)
-            (cash if self.is_income(tw) else rows).append((tw.pops, eff, tw))
-        extra = ""
-        if cash:
-            extra = " | income: " + ", ".join(
-                f"{self.name(tw.t)}@{tw.slot}[{''.join(map(str, tw.tiers))}] ${v} generated ({v / tw.pops_spent:.1f}x its cost)"
-                for v, _, tw in cash)
-        if short:
-            extra += " | lost in the first round, so only the spots were judged: " + ", ".join(
-                f"{self.name(tw.t)}@{tw.slot} {pops} pops" for pops, tw in short[:6])
+            fact = self.tower_facts(tw)
+            pops = "unknown" if fact["pops"] is None else str(fact["pops"])
+            rows.append("%s@%d[%s] pops %s spent $%d owned %d" % (
+                fact["tower"], fact["slot"], "".join(str(x) for x in fact["tiers"]),
+                pops, fact["total_spent"], fact["rounds_owned"]))
         if not rows:
-            self.last_pops_report = (("no pop readings" if not cash else "no pop readings") + extra)
+            self.last_pops_report = "no towers on the board"
             return self.last_pops_report
-        rows.sort(key=lambda r: -r[0])
-        total = sum(r[0] for r in rows)
-        top = ", ".join(f"{self.name(tw.t)}@{tw.slot}[{''.join(map(str, tw.tiers))}] {pops} pops ({eff:.0f}/$k/rd)"
-                        for pops, eff, tw in rows)
-        self.last_pops_report = f"pops (last sample): {total} total over {len(rows)} towers | top: {top}" + extra
+        self.last_pops_report = "tower facts: " + "; ".join(rows)
         return self.last_pops_report
 
     @staticmethod
@@ -1343,25 +1099,12 @@ class BuildModel:
         return f"{name}|{slot}|{self.main_path(tiers)}"
 
     def combo_value(self, name, slot, tiers):
-        """[pops per $1000 per round, games] of this tower type on this spot taken down this path, None if never measured."""
-        return self.k.combo_eff.get(self.combo_key(name, slot, tiers))
+        del name, slot, tiers
+        return None
 
     def slot_prior_matrix(self):
-        """[T][S] starting offsets for the 'buy t on slot s' outputs of a brain that is being widened with them: how much better
-        than the average slot of its kind each spot looks for each tower type, from what the pop counters taught (slot_score) and
-        from how the openings that used it went. In Q-value units, a few at most: the net's own learning decides from there."""
-        out = np.zeros((self.T, self.n_slots), dtype=np.float32)
-        for t in range(self.T):
-            sl = [s for s in range(self.n_slots)
-                  if (bool(self.towers_cfg[t].get("amphibious")) or self.slot_kind[s] == ("water" if self.wants_water(t) else "land"))]
-            if not sl:
-                continue
-            sc = np.array([self.slot_score(t, s) for s in sl], dtype=np.float64)
-            base = float(sc.mean())
-            for s, v in zip(sl, sc):
-                rate = self._open_rate(f"{self.name(t)}|{s}")[0]
-                out[t, s] = float(np.clip(math.log((v + 5.0) / (base + 5.0)), -3.0, 3.0) + 2.0 * (rate - 0.5))
-        return out
+        """No Q bias from earlier pops or openings."""
+        return np.zeros((self.T, self.n_slots), dtype=np.float32)
 
     # ------------------------------------------------------------------ what the network sees
     def mask(self, money):
@@ -1396,9 +1139,6 @@ class BuildModel:
             m[self.TARGET0 + t] = True
         if self.spend_all and not self.started and m[1:].any():
             m[0] = False             # something is still affordable and no more money is coming: spend it first
-        # An empty board whose first round moved the life total is not started that way again, when a tower can be bought.
-        if not self.started and self.k.open_dud.get("none") and m[1:].any():
-            m[0] = False
         return m
 
     def retargetable_types(self):
@@ -1458,26 +1198,8 @@ class BuildModel:
         return False
 
     def ban_zero_pops(self):
-        """End of a game: a tower whose pop counter reads 0 is banned from the slot it stands on.
-
-        The same tower type can still be bought on any other slot. A tower that was never read
-        (pops is None) is left alone. A beast that was merged away has no beast left to pop with.
-        Returns the "name|slot" keys banned from this game.
-        """
-        banned = []
-        book = self.k.placement_bans
-        for tw in self.towers:
-            if tw.pops != 0 or self.pops_exempt(tw) or any(tw.merged):
-                continue
-            key = f"{self.name(tw.t)}|{tw.slot}"
-            rec = dict(book.get(key) or {})
-            rec["n"] = int(rec.get("n", 0)) + 1
-            book[key] = rec
-            banned.append(key)
-        if banned:
-            from .dist.trace import note
-            note("ban", keys=list(banned))
-        return banned
+        """A zero pop count is a fact, not a ban."""
+        return []
 
     def features(self, money, lives, rounds_done):
         f = np.zeros(self.obs_dim, dtype=np.float32)
@@ -1504,14 +1226,15 @@ class BuildModel:
         coming = int(self.first_round) + int(rounds_done)
         threat_at = i + self.n_target
         f[threat_at: threat_at + self.n_threat] = threat_vector(coming, round_set=self.round_set)
-        self._write_board(f, threat_at + self.n_threat)
+        board_at = threat_at + self.n_threat
+        self._write_board(f, board_at, rounds_done)
         return f
 
-    def _write_board(self, f, at):
+    def _write_board(self, f, at, rounds_done=0):
         """Pack the towers into the fixed board at the end of the observation.
 
-        One record per placed tower, oldest first, up to BOARD_SLOTS. The network reads this
-        block when it picks an action. It is not a score.
+        One record per placed tower, oldest first. The first 16 records keep the legacy offsets.
+        V2 adds two age channels per record. Empty records stay zero, except unknown ages which are -1.
         """
         screen = self.cfg.get("screen") or {}
         sw = float(screen.get("w") or 1920) or 1920.0
@@ -1521,6 +1244,7 @@ class BuildModel:
         for n, tw in enumerate(shown):
             b = at + n * TOWER_FEATS
             xy = self.stood.get(tw.slot, self.slots[tw.slot] if tw.slot < len(self.slots) else (0, 0))
+            # Legacy channels stay byte-identical: a stored reading is known, a missing reading is not.
             pops_known = tw.pops is not None
             has_target = not self.towers_cfg[tw.t].get("no_target")
             f[b] = 1.0
@@ -1536,6 +1260,21 @@ class BuildModel:
             f[b + 10] = tw.tiers[0] / 5.0
             f[b + 11] = tw.tiers[1] / 5.0
             f[b + 12] = tw.tiers[2] / 5.0
+        if not self.age_channels:
+            return
+        age_at = at + self.board_slots * TOWER_FEATS
+        scale = float(max(1, self.max_round))
+        for n in range(self.board_slots):
+            if n >= len(shown):
+                f[age_at + 2 * n] = -1.0
+                f[age_at + 2 * n + 1] = -1.0
+                continue
+            tw = shown[n]
+            f[age_at + 2 * n] = max(0, int(rounds_done) - int(tw.placed_round)) / scale
+            if tw.pops is None:
+                f[age_at + 2 * n + 1] = -1.0
+            else:
+                f[age_at + 2 * n + 1] = max(0, int(rounds_done) - int(tw.pops_round)) / scale
 
     def threat_text(self, rounds_done):
         """The special bloons in the round it is playing, or about to start."""
@@ -1545,5 +1284,10 @@ class BuildModel:
     def describe(self):
         parts = []
         for tw in self.towers:
-            parts.append(f"{self.name(tw.t)}@{tw.slot}{''.join(map(str, tw.tiers))}")
-        return " ".join(parts)
+            fact = self.tower_facts(tw)
+            pops = "unknown" if fact["pops"] is None else str(fact["pops"])
+            read = "never" if fact["read_age"] is None else "r%d" % int(tw.pops_round)
+            parts.append("%s@%d %s pops %s $%d age %d read %s" % (
+                fact["tower"], fact["slot"], "".join(str(x) for x in fact["tiers"]),
+                pops, fact["total_spent"], fact["rounds_owned"], read))
+        return " | ".join(parts)

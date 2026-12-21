@@ -1871,6 +1871,51 @@ def test_real_server_loopback():
         shutil.rmtree(data, ignore_errors=True)
 
 
+def test_reward_only_profiles():
+    from btd6ai.dist import LEGACY_PROFILE, V2_PROFILE, profile_from_packet
+    from btd6ai.dist.protocol import fingerprint_body
+    geo = geometry()
+    legacy = fingerprint_body("skull_tweak", 1, "test", "silas", names(), positions(geo), 0.98, 8)
+    check(legacy["obs_dim"] == 392 and legacy["board_slots"] == 16, legacy)
+    check(legacy["obs_schema"] == LEGACY_PROFILE["obs_schema"], legacy["obs_schema"])
+    check(legacy["preprocessing"] == "legacy-screen-normalized-v1", legacy["preprocessing"])
+    profile, err = profile_from_packet({})
+    check(err == "" and profile["obs_dim"] == 392, (profile, err))
+    v2_packet = dict(V2_PROFILE)
+    profile, err = profile_from_packet(v2_packet)
+    check(err == "" and profile["obs_dim"] == 1144, (profile, err))
+    v2 = fingerprint_body("skull_tweak", 1, "test", "silas", names(), positions(geo), 0.98, 8, V2_PROFILE)
+    check(v2["obs_dim"] == 1144 and v2["board_slots"] == 64, v2)
+    check(v2["n_actions"] == 1038 and legacy["n_actions"] == 1038, "action count changed")
+    check(fingerprint("skull_tweak", 1, "test", "silas", names(), positions(geo), 0.98, 8)
+          != fingerprint("skull_tweak", 1, "test", "silas", names(), positions(geo), 0.98, 8, V2_PROFILE),
+          "v2 fingerprint matched the legacy hash")
+    cfg = contract_cfg("http://127.0.0.1:9")
+    model = BuildModel(cfg, Knowledge(None), np.random.default_rng(0))
+    check(model.obs_dim == 392 and model.n_actions == 1038, "legacy shape")
+    cfg["observation"] = dict(V2_PROFILE)
+    raw = BuildModel(cfg, Knowledge(None), np.random.default_rng(0))
+    check(raw.obs_dim == 1144 and raw.n_actions == 1038 and raw.board_slots == 64, "v2 shape")
+    errors, _hidden = compatibility_errors(raw)
+    check(errors == [], errors)
+    agent = DQNAgent(raw.obs_dim, raw.n_actions, cfg["agent"], np.random.default_rng(1))
+    check(agent.obs_dim == 1144 and agent.n_actions == 1038, "network shape")
+    path = os.path.normpath(os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), "..", "btd6_server", "btd6_server",
+        "profiles", "skull_tweak", "profile.json"))
+    if os.path.exists(path):
+        published = json.load(open(path, encoding="utf-8"))
+        body = published.get("fingerprint_body") or {}
+        if int(body.get("obs_dim") or 0) == 392:
+            check(body.get("obs_schema") == legacy["obs_schema"], body.get("obs_schema"))
+            check(body.get("preprocessing") == legacy["preprocessing"], body.get("preprocessing"))
+            check(int(body.get("board_slots") or 0) == 16, body.get("board_slots"))
+            local = fingerprint(
+                body["map_id"], body["map_revision"], body["mode"], body["hero"], body["towers"],
+                body["slots"], body["gamma"], body["n_step"])
+            check(local == published.get("fingerprint"), "legacy fingerprint differs from the server profile")
+
+
 def main():
     test_shapes_and_calibration()
     test_learning_bypass()
@@ -1884,6 +1929,7 @@ def main():
     test_full_calibration()
     test_lattice_exclusions()
     test_calibration_repair()
+    test_reward_only_profiles()
     test_real_server_loopback()
     print("distributed acceptance checks passed")
 

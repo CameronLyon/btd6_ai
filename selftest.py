@@ -821,24 +821,21 @@ def pops_learning():
     agent = DQNAgent(env.obs_dim, env.n_actions, cfg["agent"], rng)
     stop = threading.Event()
     res = [train.run_episode(env, agent, cfg, stop) for _ in range(40)]
-    assert any("pops" in (r.get("pops") or "") for r in res), [r.get("pops") for r in res[:3]]
-    assert len(k.slot_eff) > 8 and k.type_eff and k.path_eff, (len(k.slot_eff), k.type_eff)
-    # the bot should now prefer spots that really pop more (hidden quality in the sim), without exploring
+    assert any("tower facts" in (r.get("pops") or "") or "pops" in (r.get("pops") or "") for r in res), [r.get("pops") for r in res[:3]]
+    assert k.slot_eff == {} and k.type_eff == {} and k.path_eff == {}
+    # Slot choice is the published order, not the hidden pop quality.
     env.model.explore_prob = 0.0
     env.model.reset()
-    good = 0
     for t in range(env.model.T):
         free = env.model.free_slots(t)
-        pick = env.model.pick_slot(t)
-        qual = sorted(env.slot_quality[(t, s)] for s in free)
-        good += env.slot_quality[(t, pick)] >= qual[len(qual) // 2]
-    assert good >= env.model.T * 0.6, good
-    # JSON round trip of the new knowledge
+        if free:
+            assert env.model.pick_slot(t) == free[0]
     import tempfile
     p = os.path.join(tempfile.mkdtemp(), "k.json")
     k.path = p
     k.save()
-    assert Knowledge(p).slot_eff == k.slot_eff
+    saved = json.load(open(p, encoding="utf-8"))
+    assert "slot_eff" not in saved and "type_eff" not in saved
 
 
 @test
@@ -1047,23 +1044,16 @@ def silas_goes_to_the_spot_where_he_took_the_biggest_share_of_the_pops_and_tries
     k.slot_eff["dart_monkey|4"] = [30.0, 3]
     k.slot_eff["dart_monkey|7"] = [10.0, 3]
     order, why = m.hero_slot_order()
-    assert order[0] == 4 and "not stood" in why, (order, why)
-    # he stood on 7 and took 40% of the board's pops, on 4 only 10%: from now on 7 is first (exploration switched off)
+    assert order[0] == 0 and why == "published slot order", (order, why)
     k.hero_eff["7"], k.hero_eff["4"] = [0.40, 2], [0.10, 2]
-    m.hero_explore_prob = 0.0
     order, why = m.hero_slot_order()
-    assert order[0] == 7 and "40%" in why, (order, why)
-    # a taken slot, a dead slot and a big-tower spot are never his
-    m.taken.add(7)
-    assert m.hero_slot_order()[0][0] == 4
-    m.taken.discard(7)
+    assert order[0] == 0, (order, why)          # earlier pop share does not reorder the slots
+    m.taken.add(0)
+    assert m.hero_slot_order()[0][0] == 1
+    m.taken.discard(0)
     m.slot_big[7] = True
     assert 7 not in m.hero_slot_order()[0]
     m.slot_big[7] = False
-    # with exploration always on and spots he has not tried left, he tries one of those
-    m.hero_explore_prob = 1.0
-    order, why = m.hero_slot_order()
-    assert str(order[0]) not in k.hero_eff and "not stood" in why, (order, why)
 
 
 @test
@@ -1078,16 +1068,10 @@ def silas_learns_his_share_only_from_a_game_where_it_means_something():
         tw.pops = 300
     # 200 own pops against 600 from the towers: a quarter of the board's pops
     note = m.learn_hero(5, 200, 0, 12)
-    assert k.hero_eff["5"] == [0.25, 1] and "Silas@5" in note, (k.hero_eff, note)
-    # a second game on the same spot moves the average
-    m.learn_hero(5, 600, 0, 12)                         # 50%
-    assert 0.25 < k.hero_eff["5"][0] < 0.5 and k.hero_eff["5"][1] == 2, k.hero_eff
-    # nothing is learnt: counter never read, he stood less than 2 rounds, no tower reading
-    before = dict(k.hero_eff)
-    assert m.learn_hero(6, None, 0, 12) == "" and m.learn_hero(6, 100, 10, 11) == "" and m.learn_hero(None, 100, 0, 12) == ""
-    for tw in m.towers:
-        tw.pops = None
-    assert m.learn_hero(6, 100, 0, 12) == "" and k.hero_eff == before
+    assert k.hero_eff == {} and "200 pops" in note, (k.hero_eff, note)
+    assert "600 pops" in m.learn_hero(5, 600, 0, 12)
+    assert k.hero_eff == {}
+    assert m.learn_hero(6, None, 0, 12) == "" and m.learn_hero(None, 100, 0, 12) == ""
 
 
 @test
@@ -1102,9 +1086,9 @@ def silas_is_placed_where_he_did_best_and_his_own_counter_is_read_and_learnt_at_
     env = real_env.RealEnv(cfg, k, np.random.default_rng(0))
     env.model.hero_explore_prob = 0.0
     env.reset()
-    assert env.hero_slot == 3 and env.hero_placed_round == 0, env.hero_slot
+    assert env.hero_slot == 0 and env.hero_placed_round == 0, env.hero_slot
     reads = iter([120, 90, 400])                      # the second one is a misread (the counter only goes up)
-    env._read_pops = lambda slot: next(reads) if slot == 3 else None
+    env._read_pops = lambda slot: next(reads) if slot == env.hero_slot else None
     env.rounds_done = 4
     env._sample_hero_pops()
     env._sample_hero_pops()
@@ -1112,12 +1096,12 @@ def silas_is_placed_where_he_did_best_and_his_own_counter_is_read_and_learnt_at_
     env.rounds_done = 10
     env._sample_hero_pops()
     assert env.hero_pops == 400 and env.hero_pops_round == 10
-    env.model.apply_place_ok(0, 0, 200)
+    env.model.apply_place_ok(0, 1, 200)
     env.model.towers[0].pops = 400
     env.lives = 0
-    env.finish_episode()
-    assert k.hero_eff["3"][1] == 3, k.hero_eff           # the game was counted: 400 of 800 = 50%
-    assert abs(k.hero_eff["3"][0] - 0.5) < 0.01, k.hero_eff
+    note = env.finish_episode()
+    assert k.hero_eff == {}
+    assert "400 pops" in note, note
 
 
 @test
@@ -1338,18 +1322,39 @@ def click_off_spots_avoid_the_panels():
 
 
 @test
-def closing_the_upgrade_panel_clicks_the_top_center_grass():
-    """Pop counts open the upgrade panel. Leaving it must click the empty grass under the brown border, not the map."""
+def closing_the_upgrade_panel_presses_escape():
+    """Pop counts open the upgrade panel. Leaving it presses Escape, and a settings menu gets a second Escape."""
     from btd6ai.game_io import Game
     g = Game.__new__(Game)
     g.screen = type("S", (), {"w": 2880})()
     g.cfg = {"screen": {"w": 2880}}
+    g.tm = {"key_hold": 0.0}
     assert g.panel_dismiss_at() == (1440, 80)
-    clicks = []
-    g.click = lambda x, y: clicks.append((x, y))
+    keys = []
+    g.press_escape = lambda: keys.append("esc")
     g.sleep = lambda s: None
     g.panel_open = lambda: None
-    assert g.deselect() is True and clicks == [(1440, 80)]
+    g.pause_restart_at = lambda frame=None: None
+    assert g.deselect() is True and keys == []
+
+    state = {"panel": "left", "settings": False}
+    def panel_open():
+        return state["panel"]
+    def pause_restart_at(frame=None):
+        return (10, 10) if state["settings"] else None
+    def press_escape():
+        keys.append("esc")
+        if state["panel"] is not None:
+            state["panel"] = None
+            state["settings"] = True          # this Escape closed the panel and opened settings
+        else:
+            state["settings"] = False
+    g.panel_open = panel_open
+    g.pause_restart_at = pause_restart_at
+    g.press_escape = press_escape
+    keys.clear()
+    assert g.deselect() is True and keys == ["esc", "esc"]
+    assert state["panel"] is None and state["settings"] is False
 
 
 @test
@@ -1886,12 +1891,12 @@ def a_game_lost_in_the_first_round_still_teaches_the_bot_which_spots_pop_nothing
     m.apply_place_ok(dart, 1, 200)                          # popped a few
     for tw, v in zip(m.towers, (0, 40)):
         tw.pops, tw.pops_spent, tw.pops_round, tw.placed_round = v, tw.spent, 1, 0      # the lost round counts as round 1
-    assert m.learn_pops() == "no pop readings" and not k.slot_eff                       # a game that is not lost: still too new
     rep = m.learn_pops(lost=True)
-    assert "only the spots were judged" in rep and "dart_monkey@0 0 pops" in rep, rep
-    assert k.slot_eff["dart_monkey|0"][0] == 0 and k.slot_eff["dart_monkey|1"][0] > 0
-    assert "dart_monkey" not in k.type_eff and not k.path_eff                           # one round says nothing about the type
-    assert m.slot_score(dart, 0) < m.slot_score(dart, 2) < m.slot_score(dart, 1)         # dud < a spot never tried < a spot that popped
+    assert "dart_monkey@0" in rep and "pops 0" in rep and "pops 40" in rep, rep
+    assert k.slot_eff == {} and k.type_eff == {}
+    fresh = BuildModel(cfg, k, np.random.default_rng(1))
+    fresh.explore_prob = 0.0
+    assert 0 in fresh.free_slots(dart) and fresh.pick_slot(dart) == fresh.free_slots(dart)[0]
 
 
 @test
@@ -2506,10 +2511,12 @@ def the_village_and_other_towers_that_never_pop_are_left_out_of_pop_learning():
     for tw in m.towers:
         tw.pops, tw.pops_spent, tw.pops_round, tw.placed_round = 0, tw.spent, 10, 2     # both read 0 pops after 8 rounds
     assert [tw.slot for tw in m.zero_pop_towers()] == [1]                             # no zero-pop penalty for the village
-    m.learn_pops()
-    assert "monkey_village" not in k.type_eff and not any(key.startswith("monkey_village") for key in k.slot_eff)
-    assert not any(key.startswith("monkey_village") for key in k.path_eff)
-    assert "dart_monkey" in k.type_eff                                                # a tower that should pop is still judged
+    rep = m.learn_pops()
+    assert "monkey_village" in rep and "dart_monkey" in rep, rep
+    assert k.type_eff == {} and k.slot_eff == {}
+    assert 0 in m.free_slots(vil) or m.towers[0].slot == 0
+    later = BuildModel(cfg, k, np.random.default_rng(1))
+    assert 1 in later.free_slots(dart)
 
 
 @test
@@ -2957,73 +2964,27 @@ def a_tower_type_not_used_in_ten_games_must_be_bought_by_round_twenty():
     k.type_last_game["dart_monkey"] = 1                                          # ... except the dart monkey (game 1)
     k.games["n"] = 11                                                            # this is game 12: only game 1 is >10 games ago
     m.begin_game()
-    assert m.game_no == 12 and m.fresh == {"dart_monkey"} and m.trial_t == dart and m.trial_pending()
+    assert m.game_no == 12 and not m.trial_pending() and m.forced_trial(10 ** 6) is None
     assert k.games["n"] == 12
     price = m.place_cost(dart)
-    m.update_trial(13)
-    assert not m.trial_active and m.forced_trial(10 ** 6) is None                # free play until round 14
     m.update_trial(14)
-    assert m.trial_active
-    mk = m.mask(price - 1)
-    assert not mk[1:].any() and mk[0]                                            # saving: only START is on offer
-    assert m.forced_trial(price - 1) is None
-    assert m.forced_upgrade(10 ** 6) is None                                     # no spend rule while saving for it
-    mk = m.mask(price)
-    assert mk[1 + dart] and mk[1:].sum() == 1                                    # affordable: it is the only purchase
-    assert m.forced_trial(price) == 1 + dart                                     # ...and it is forced
+    assert not m.trial_active
+    mk = m.mask(10 ** 6)
+    assert mk[1 + dart] and mk[1:].sum() > 1                                     # other legal buys stay available
     m.hold_spending = True
     m.update_trial(15)
     assert not m.trial_active                                                    # the hero comes first
     m.hold_spending = False
     m.update_trial(15)
     m.apply_place_ok(dart, m.free_slots(dart)[0], price)
-    assert m.trial_done and not m.trial_active and k.type_last_game["dart_monkey"] == 12
-    assert m.mask(10 ** 6)[1:1 + m.T].any()                                      # back to free play
-
-    # another fresh type bought on its own counts too
-    k.games["n"] = 11
-    k.type_last_game["dart_monkey"] = 1
-    k.type_last_game[names[1]] = 1
+    assert m.mask(10 ** 6)[1:1 + m.T].any()
     m.reset()
     m.begin_game()
-    other = [n for n in m.fresh if n != names[m.trial_t]][0]
-    m.apply_place_ok(names.index(other), m.free_slots(names.index(other))[0], m.place_cost(names.index(other)))
-    assert m.trial_done
-
-    # a trial tower that can not be placed twice in a row is dropped (and tried, so the next game picks another)
-    k.games["n"] = 11
-    k.type_last_game["dart_monkey"] = 1
-    m.reset()
-    m.begin_game()
-    t = m.trial_t
-    for _ in range(2):
-        m.apply_place_fail(t, m.free_slots(t)[0])
-        assert m.trial_pending()
-    m.apply_place_fail(t, m.free_slots(t)[0])                                    # (the third refusal drops it)
-    assert m.trial_done and k.type_last_game[names[t]] == m.game_no
-
-    # too dear to reach: given up at round 30; and the last slot under the cap is kept for it
-    k.games["n"] = 11
-    k.type_last_game["dart_monkey"] = 1
-    m.reset()
-    m.begin_game()
-    m.update_trial(14)
-    assert m.trial_active
-    m.update_trial(30)
-    assert m.trial_done and not m.trial_active
-    m.reset()
-    k.type_streak.clear()                                                        # (the refusals above left a streak on it)
     m.max_towers = 3
-    k.games["n"] = 11
-    k.type_last_game["dart_monkey"] = 1
-    k.type_last_game[names[1]] = 5
-    m.begin_game()
-    assert m.trial_t == dart
-    lt = [t for t in _land_types(m) if t != dart]
-    for i in range(2):
+    lt = _land_types(m)
+    for i in range(3):
         m.apply_place_ok(lt[i], m.free_slots(lt[i])[0], m.place_cost(lt[i]))
-    assert not m.can_place(lt[2], 10 ** 6)                                       # the last slot is the trial tower's
-    assert m.can_place(dart, 10 ** 6)
+    assert not m.can_place(lt[3], 10 ** 6)                                       # the tower cap still applies
 
 
 @test
@@ -3042,21 +3003,11 @@ def a_slot_is_kept_free_for_the_trial_tower_even_in_the_pool():
     k.games["n"] = 11
     m.begin_game()
     bucc, sub, ice = names.index("monkey_buccaneer"), names.index("monkey_sub"), names.index("ice_monkey")
-    assert m.trial_t == bucc and m.reserved_slot in (4, 5), (m.trial_t, m.reserved_slot)
-    other = 9 - m.reserved_slot                                                  # the other water spot
-    assert m.free_slots(sub) == [other] and m.reserved_slot not in m.free_slots(ice)   # nobody else may take the kept one
-    m.apply_place_ok(sub, other, 350)                                            # a sub takes the other water spot ...
-    assert m.free_slots(sub) == []
-    assert m.free_slots(bucc) == [m.reserved_slot] and m.can_place(bucc, 10 ** 6)  # ... and the pool still has room for him
-    assert m.pick_slot(bucc) == m.reserved_slot
-    m.apply_place_ok(bucc, m.reserved_slot, 540)
-    assert m.trial_done
-    # a type that just failed to place is not picked as the trial tower
-    k.games["n"] = 11
-    k.type_streak["monkey_buccaneer"] = 2
-    m.reset()
-    m.begin_game()
-    assert m.trial_t is None and m.trial_done
+    assert m.trial_t is None and not m.trial_pending()
+    assert set(m.free_slots(bucc)) == {4, 5} and set(m.free_slots(sub)) == {4, 5}
+    m.apply_place_ok(sub, 4, 350)
+    assert m.free_slots(sub) == [5]
+    assert 5 in m.free_slots(bucc) and m.can_place(bucc, 10 ** 6)
 
 
 @test
@@ -3078,12 +3029,11 @@ def a_big_trial_tower_keeps_the_only_roomy_slot_free_for_itself():
     k.games["n"] = 11
     m.begin_game()
     heli, dart = names.index("heli_pilot"), names.index("dart_monkey")
-    assert m.trial_t == heli and m.reserved_slot == 3, (m.trial_t, m.reserved_slot)
-    assert all(s not in m.free_slots(dart) for s in (2, 3, 4))                  # the roomy slot and the ones touching it
+    assert m.trial_t is None and 3 in m.free_slots(heli)
+    assert 0 in m.free_slots(dart)                                               # no slot is reserved for a forced trial
     m.apply_place_ok(dart, 0, 215)
-    assert m.free_slots(heli) == [3] and m.pick_slot(heli) == 3
+    assert 3 in m.free_slots(heli)
     m.apply_place_ok(heli, 3, 1620)
-    assert m.trial_done and m.trial_placed == "heli_pilot"
     assert m.k.place_cost["heli_pilot"] == 1620                                  # the real price is learnt
 
 
@@ -3200,14 +3150,10 @@ def the_trial_history_is_rebuilt_from_the_episode_log():
     cfg["slot_kinds"] = ["land"] * 4 + ["water"] * 2
     m = BuildModel(cfg, k, np.random.default_rng(0))
     m.begin_game()
-    assert k.games["seeded"] == 2 and m.game_no == 40, (k.games, m.game_no)      # game numbers are episode numbers now
-    assert k.type_last_game["monkey_buccaneer"] == 1 and k.type_last_game["sniper_monkey"] == 1
-    assert k.type_last_game["boomerang"] == 20 and k.type_last_game["desperado"] == 39
-    assert k.type_last_game["dart_monkey"] == 39                                 # the unlogged game counts as the last one
-    assert {"monkey_buccaneer", "sniper_monkey", "boomerang"} == m.fresh, m.fresh
-    assert m.name(m.trial_t) == "monkey_buccaneer"                               # the one unused the longest comes first
+    assert m.game_no == 4 and not m.trial_pending(), (k.games, m.game_no)
+    assert k.type_last_game == {} and m.fresh == set() and m.trial_t is None
     m.begin_game()
-    assert m.game_no == 41 and k.games["seeded"] == 2                            # rebuilt once, not at every game
+    assert m.game_no == 5 and not m.trial_pending()
 
 
 @test
@@ -3261,7 +3207,7 @@ def the_super_monkey_can_be_the_trial_tower():
     sup = names.index("super_monkey")
     assert 2000 < m.place_cost(sup) <= m.trial_max_price and round(2500 * 1.08) <= m.trial_max_price   # (CHIMPS price: 2700)
     m.begin_game()
-    assert m.fresh == {"super_monkey"} and m.trial_t == sup and m.reserved_slot == 3, (m.fresh, m.trial_t, m.reserved_slot)
+    assert m.trial_t is None and 3 in m.free_slots(sup)
 
 
 @test
@@ -3286,8 +3232,8 @@ def every_ladder_tower_is_open_from_the_start_and_can_be_the_trial_tower():
     m = BuildModel(cfg, k, np.random.default_rng(0))
     m.allowed = set(ch)
     m.begin_game()
-    assert m.fresh == set(C.EXTRA_LADDER), m.fresh                              # all seven are trial candidates
-    assert m.name(m.trial_t) in C.EXTRA_LADDER
+    assert m.trial_t is None and not m.trial_pending()
+    assert all(m.usable(names.index(n)) for n in C.EXTRA_LADDER)
 
 
 @test
@@ -3392,17 +3338,8 @@ def a_tier_five_with_a_cross_path_is_scored_on_its_pops_alone_at_the_end():
     b = add("wizard_monkey", [0, 2, 5], 900000, 40000)                 # raw 900000: no cap, it pays in full (whatever it cost)
     c = add("ice_monkey", [5, 2, 0], None, 40000)                      # never read: nothing
     d = add("desperado", [2, 5, 2], 40000, 40000, t5=70)               # reached tier 5 in the last round: the rounds do not matter now
-    got = {tw.slot: (round(raw, 2), round(rew, 3)) for tw, raw, rew in m.tier5_rewards(rw)}
-    assert got == {a.slot: (40000.0, round(rw["tier5_end_coef"] * 40000 / rw["tier5_end_scale"], 3)),
-                   b.slot: (900000.0, round(rw["tier5_end_coef"] * 900000 / rw["tier5_end_scale"], 3)),
-                   d.slot: (40000.0, round(rw["tier5_end_coef"] * 40000 / rw["tier5_end_scale"], 3))}, got
-    b.pops_spent = 400000                                                              # what it cost makes no difference
-    assert {tw.slot: raw for tw, raw, _ in m.tier5_rewards(rw)}[b.slot] == 900000.0
-    m.round_now = 200                                                                  # nor do the rounds it stood as tier 5
-    assert {tw.slot: raw for tw, raw, _ in m.tier5_rewards(rw)}[a.slot] == 40000.0
-    m.round_now = 70
-    assert m.tier5_rewards(dict(rw, tier5_end_coef=0.0)) == []                           # off
-    assert [r for _, _, r in m.tier5_rewards(dict(rw, tier5_end_cross_min=0)) if r > 0] != []
+    assert m.tier5_rewards(rw) == []
+    assert a.pops == 40000 and b.pops == 900000 and c.pops is None and d.tiers[1] == 5
 
     # the end of a game books the reward on the step of the tier-5 upgrade and puts it in the return and the report
     env = SimEnv(cfg, Knowledge(None), np.random.default_rng(0))
@@ -3427,7 +3364,7 @@ def the_pop_counters_are_read_right_before_the_last_round_so_a_win_learns_from_t
     from btd6ai.sim_env import SimEnv
     cfg = make_cfg()
     cfg["game"]["max_round"] = 12
-    cfg["pops"]["every"] = 100                                                     # no routine sample falls anywhere near the end
+    cfg["pops"]["every"] = 100                                                     # leftover config; rounds no longer scan
     env = SimEnv(cfg, Knowledge(None), np.random.default_rng(0))
     env.reset()
     m = env.model
@@ -3435,19 +3372,20 @@ def the_pop_counters_are_read_right_before_the_last_round_so_a_win_learns_from_t
     m.apply_place_ok(dart, 5, 200)
     env.sim_towers.append({"t": dart, "slot": 5, "tiers": [0, 0, 0], "pops": 0})
     env.sim_lives = env.lives = 10 ** 6                                            # it can not lose
-    last, status = None, None
+    status = None
     for _ in range(30):
         _, _, done, info = env.step(0)
         status = info["status"]
         if done:
             break
-        last = m.towers[0].pops_round
+        assert m.towers[0].pops is None                                            # unread while the game is still going
     assert status == "victory" and env.rounds_done == 12, (status, env.rounds_done)
-    assert last == 11 and m.towers[0].pops is not None and m.towers[0].pops > 0, (last, m.towers[0].pops)   # read before round 12
+    assert m.towers[0].pops is not None and m.towers[0].pops > 0, m.towers[0].pops   # read once the win is over
+    assert m.towers[0].pops_round == 12
     assert m.round_now == 12                                                       # the end-of-game rewards count up to the win
-    assert env._final_sampled
+    assert env._end_pops_read
     env.reset()
-    assert not env._final_sampled                                                  # a new game takes its own last look
+    assert not env._end_pops_read                                                  # a new game takes its own last look
 
 
 @test
@@ -3503,11 +3441,10 @@ def old_knowledge_seeds_which_types_count_as_used():
     k.type_eff[names[1]] = [30.0, 2]                                             # popped in some earlier game
     k.place_cost["hero:silas"] = 920
     m.begin_game()
-    assert names[0] not in m.fresh and names[1] not in m.fresh
-    assert set(names[2:]) <= m.fresh and "hero:silas" not in k.type_last_game
-    assert m.trial_t is not None and m.name(m.trial_t) in names[2:]              # a type it never bought is the trial tower
+    assert m.trial_t is None and not m.trial_pending()
+    assert k.place_cost[names[0]] == 215
     m.apply_place_ok(0, m.free_slots(0)[0], 215)
-    assert m.trial_pending()                                                     # a well-known type does not satisfy it
+    assert m.can_place(2, 10 ** 6)
 
 
 @test
@@ -3532,31 +3469,9 @@ def the_note_has_a_line_for_the_trial_tower_and_excluded_types_are_never_picked(
         m.reset()
         k.games["n"] = 11
         m.begin_game()
-        assert m.name(m.trial_t) == "mortar", m.name(m.trial_t)
-    assert SN.trial_line(m) == "   trial tower: Mortar - due by round 20"
-    m.update_trial(15)
-    assert "saving for it, due by round 20" in SN.trial_line(m)
-    rs = m.reserved_slot
-    near = [s for s in range(10) if s != rs and abs(m.slots[s][0] - m.slots[rs][0]) < m.neighbor_px]
-    assert near and all(s not in m.free_slots(0) for s in near + [rs])    # nothing else may be built next to the kept slot
-    assert not any(m.in_trial_zone(s) for s in range(10) if s not in near and s != rs)
-    m.apply_place_ok(names.index("mortar"), m.free_slots(names.index("mortar"))[0], 800)
-    assert SN.trial_line(m) == "   trial tower: Mortar - done (Mortar is on the board)"
-    m.trial_placed = "tack_shooter"                                                # another untried type counted instead
-    assert SN.trial_line(m) == "   trial: done - Tack Shooter is on the board (a type not used lately; Mortar was only the fallback pick)", SN.trial_line(m)
-    m.trial_placed = "mortar"
-    assert rs in m.free_slots(0) or rs in m.taken                         # the kept zone is released
-    m.reset()
-    k.games["n"] = 11
-    k.type_last_game["mortar"] = 1                                       # (buying it just now made it "recent")
-    m.begin_game()
-    m.update_trial(30)
-    assert SN.trial_line(m) == "   trial tower: Mortar - dropped this game"
-    for n in names:
-        k.type_last_game[n] = 10
-    m.reset()
-    m.begin_game()
-    assert SN.trial_line(m).startswith("   trial tower: none")
+        assert m.trial_t is None and not m.trial_pending()
+    assert SN.trial_line(m) is None
+    assert m.free_slots(0)                                                     # neighbouring slots stay available
 
 
 @test
@@ -3574,12 +3489,11 @@ def games_in_the_simulator_respect_the_cap_and_try_new_types():
     long_games = 0
     for _ in range(25):
         res = train.run_episode(env, agent, cfg, stop)
-        assert len(env.model.towers) <= 15, len(env.model.towers)
-        if res["rounds_done"] >= 21 and env.model.trial_t is not None:
+        assert len(env.model.towers) <= 16, len(env.model.towers)   # cap plus the hero, if bought
+        if res["rounds_done"] >= 21:
             long_games += 1
-            assert env.model.trial_done, "the trial tower was not bought by round 21"
-    assert k.games["n"] == 25 and len(k.type_last_game) > 3, (k.games, k.type_last_game)
-    assert long_games > 0, "no simulated game with a trial tower lasted past round 20"
+    assert k.games["n"] == 25, k.games
+    assert long_games > 0
 
 
 @test
@@ -3610,10 +3524,8 @@ def a_game_stopped_midway_still_teaches_from_its_last_pop_readings():
     env.rounds_done = 84
     stats = []
     train._learn_from_stopped_game(env, agent, cfg, logging.getLogger("stopped_test"))
-    eff = 800000 / (650 / 1000.0) / 64
-    assert abs(k.type_eff["mortar"][0] - round(eff, 3)) < 0.01, k.type_eff
-    assert "mortar|6" in k.slot_eff
-    assert "monkey_village" not in k.type_eff                                     # (and the village is not punished for 0 pops)
+    assert k.type_eff == {} and k.slot_eff == {}
+    assert env.model.towers[0].pops == 800000
     # a game that had barely started teaches nothing (and must not crash)
     env.reset()
     env.rounds_done = 1
@@ -3846,11 +3758,9 @@ def a_banana_farm_is_scored_by_the_cash_it_made_and_is_never_punished():
     for tw in m.towers:
         tw.pops_round = 12
     rep = m.learn_pops()
-    assert "banana_farm" in k.type_eff and "monkey_village" not in k.type_eff          # farm learned as income, village skipped
-    assert "income:" in rep and "$2500 generated" in rep, rep
-    assert k.slot_eff["banana_farm|0"][0] > k.slot_eff["banana_farm|1"][0]             # the farm that earned has the better slot
-    # an upgrade goes to the farm that has earned more per dollar
-    assert m.pop_rate(m.towers[0]) > m.pop_rate(m.towers[1])
+    assert "banana_farm@0" in rep and "2500" in rep and "monkey_village" in rep, rep
+    assert k.type_eff == {} and k.slot_eff == {}
+    assert m.counter_kind(m.towers[0]) == "cash" and m.counter_kind(m.towers[3]) == "none"
 
 
 @test
@@ -4190,9 +4100,9 @@ def moved_big_spots_forget_only_the_records_of_the_old_big_spots():
              "slot_eff": {"monkey_ace|27": [5.0, 2], "dart_monkey|3": [9.0, 4]}, "slot_dead": {"28": 2, "3": 1},
              "place_cost": {"monkey_ace": 865}}
         json.dump(k, open(os.path.join(d, "r1", "knowledge.json"), "w"))
-        assert C.forget_big_slot_stats(d, "r1", 26) == 3
+        assert C.forget_big_slot_stats(d, "r1", 26) == 2
         out = json.load(open(os.path.join(d, "r1", "knowledge.json")))
-        assert out["slot_fail"] == {"dart_monkey|3": 2, "monkey_sub|22": 2} and out["slot_eff"] == {"dart_monkey|3": [9.0, 4]}
+        assert out["slot_fail"] == {"dart_monkey|3": 2, "monkey_sub|22": 2}
         assert out["slot_dead"] == {"3": 1} and out["place_cost"] == {"monkey_ace": 865}
         assert C.forget_big_slot_stats(d, "r1", 26) == 0 and C.forget_big_slot_stats(d, "nope", 26) == 0
 
@@ -4417,14 +4327,12 @@ def mermonkey_and_ice_monkey_are_tried_on_water_slots_and_land_towers_never_are(
     ice, mer, dart = names.index("ice_monkey"), names.index("mermonkey"), names.index("dart_monkey")
     assert {6, 7} <= set(m.free_slots(ice)) and {6, 7} <= set(m.free_slots(mer))   # they may stand on water
     assert not ({6, 7} & set(m.free_slots(dart)))                                   # a land tower may not
-    # the water slot is not ranked below every land slot any more: Ice Monkey ties with slot 0, Mermonkey starts ahead
-    assert m.slot_score(ice, 6) >= m.slot_score(ice, 1) and m.slot_score(mer, 6) > m.slot_score(mer, 0)
-    assert m.slot_score(dart, 5) < m.slot_score(dart, 0)                            # (land slots still lose a little with every place)
+    m.explore_prob = 0.0
     m.started = True
-    assert m.pick_slot(mer) == 6                                                    # the first Mermonkey goes in the water
-    k.slot_eff["mermonkey|6"] = [1.0, 3]                                            # ... and if it pops little there, the land wins
-    k.type_eff["mermonkey"] = [60.0, 5]
-    assert m.pick_slot(mer) != 6
+    assert 6 in m.free_slots(mer) and 0 in m.free_slots(mer)
+    assert m.pick_slot(mer) == m.free_slots(mer)[0]                                 # published order, water still legal
+    k.slot_eff["mermonkey|6"] = [1.0, 3]
+    assert m.pick_slot(mer) == m.free_slots(mer)[0]                                 # a low pop reading does not ban the slot
 
 
 @test
@@ -4455,7 +4363,7 @@ def big_spots_are_offered_to_big_towers_only_and_come_after_the_spaces():
     assert m.free_slots(heli) == [1, 2, 3]                                                                # big tower: roomy slot + the big spots
     assert m.free_slots(dart) == [0, 1]                                                                    # small towers never take a big spot
     assert 2 not in m.free_slots(farm) and 3 not in m.free_slots(farm)                                    # nor does the Banana Farm
-    assert m.pick_slot(heli) == 2                                                                          # a big spot has no late-in-the-list penalty
+    assert m.pick_slot(heli) == 1                                                                          # first legal slot, including a roomy ordinary slot
 
 
 @test
@@ -4496,7 +4404,8 @@ def opening_that_loses_round_one_is_not_repeated():
     k.type_eff["tack_shooter"] = [80.0, 10]
     k.slot_eff["tack_shooter|2"] = [90.0, 1]                       # it looked fine once
     first = BuildModel(cfg, k, np.random.default_rng(0))
-    assert first.pick_slot(tack) == 2
+    first.explore_prob = 0.0
+    assert first.pick_slot(tack) == first.free_slots(tack)[0]
     for game in range(2):
         m = BuildModel(cfg, k, np.random.default_rng(game))
         m.apply_place_ok(tack, 2, 330)
@@ -4504,8 +4413,10 @@ def opening_that_loses_round_one_is_not_repeated():
         tw.pops, tw.pops_spent, tw.pops_round, tw.placed_round = 26, 330, 1, 0
         m.round_now = 0
         rep = m.learn_pops(lost=True)
-        assert "only the spots were judged" in rep
-    assert k.slot_eff["tack_shooter|2"][0] < 50 and BuildModel(cfg, k, np.random.default_rng(5)).pick_slot(tack) != 2
+        assert "tack_shooter@2" in rep and "pops 26" in rep, rep
+    later = BuildModel(cfg, k, np.random.default_rng(5))
+    later.explore_prob = 0.0
+    assert 2 in later.free_slots(tack) and later.pick_slot(tack) == later.free_slots(tack)[0]
     # the same reading in a game that went on (not an early loss) is learned at face value
     k2 = Knowledge(None)
     m = BuildModel(cfg, k2, np.random.default_rng(0))
@@ -4513,8 +4424,8 @@ def opening_that_loses_round_one_is_not_repeated():
     tw = m.towers[0]
     tw.pops, tw.pops_spent, tw.pops_round, tw.placed_round = 400, 330, 6, 0
     m.round_now = 6
-    m.learn_pops(lost=True)
-    assert abs(k2.slot_eff["tack_shooter|2"][0] - 400 / 0.33 / 6) < 1.0
+    rep = m.learn_pops(lost=True)
+    assert "400" in rep and k2.slot_eff == {}
 
 
 def _poly_pos(poly, dist):
@@ -4746,11 +4657,10 @@ def the_opening_record_is_rebuilt_from_a_log_and_counts_only_what_was_bought_bef
         kp = os.path.join(d, "knowledge.json")
         with open(kp, "w") as f:
             json.dump({"slot_eff": {}}, f)
-        assert Knowledge(kp).open_rec["desperado|5+tack_shooter|2"] == [0, 2]
-        assert Knowledge(kp).open_exact["desperado|5+tack_shooter|2"] == [0, 2]
+        assert Knowledge(kp).open_rec == {} and Knowledge(kp).open_exact == {}
         with open(kp, "w") as f:
             json.dump({"open_rec": {"x|1": [1, 1]}, "open_exact": {"x|1": [1, 1]}}, f)
-        assert Knowledge(kp).open_rec == {"x|1": [1, 1]} and Knowledge(kp).open_exact == {"x|1": [1, 1]}
+        assert Knowledge(kp).open_rec == {} and Knowledge(kp).open_exact == {}
     assert openbook.rebuild_from_log("/no/such/train.log") == ({}, {})
 
 
@@ -4767,31 +4677,22 @@ def an_opening_tower_takes_the_spot_with_the_best_record_alone_and_with_the_towe
            "desperado|2+tack_shooter|5": [6, 10], "desperado|1+tack_shooter|2": [0, 3]}
     m, k = _opening_model_named(rec)
     assert not m.started
+    m.explore_prob = 0.0
     s1 = m.pick_slot(0)
-    assert s1 == 1, s1                                   # 12 of 12 beats the unseen spots (50%) and the 3-of-8 one
+    assert s1 == m.free_slots(0)[0], s1
     m.apply_place_ok(0, s1, 300)
     assert m.towers[0].opening
-    assert m.pick_slot(1) == 11
-    # the pair record overrides a spot that is fine alone: with Tack on 5, Desperado on 2 (6 of 10 together) beats an unseen spot
+    assert m.pick_slot(1) == m.free_slots(1)[0]
     m2, _ = _opening_model_named(rec)
     m2.apply_place_ok(0, 5, 300)
-    assert m2.opening_score(1, 2) > m2.opening_score(1, 4)
-    # ... and a pair that always lost is worse than a spot nobody tried: Tack on 2 with Desperado on 1 (0 of 3)
-    m2b, _ = _opening_model_named(rec)
-    m2b.apply_place_ok(0, 2, 300)
-    assert m2b.opening_score(1, 1) < m2b.opening_score(1, 4)
-    # the pair counts whichever tower came first: Desperado down on 2, then Tack Shooter: slot 5 (6 of 10 together) beats an unseen spot
-    m2c, _ = _opening_model_named(rec)
-    m2c.apply_place_ok(1, 2, 300)
-    assert m2c.opening_score(0, 5) > m2c.opening_score(0, 7)
-    # a spot that has lost every game it was in never comes back through exploration either
+    assert m2.opening_score(1, 2) == m2.opening_score(1, 4) == 0.0
     m3, _ = _opening_model_named(rec, explore=1.0)
     picks = {m3.pick_slot(0) for _ in range(60)}
-    assert 2 not in picks and picks - {1}, picks         # explores (something besides slot 1) but never the 0-for-6 slot 2
-    # after the first round the old rule applies and the opening record is ignored
+    assert 2 in m3.free_slots(0) and picks, picks
     m4, _ = _opening_model_named(rec)
     m4.started = True
-    assert m4.pick_slot(0) == min(m4.free_slots(0))      # (no pops data: the original slot order)
+    m4.explore_prob = 0.0
+    assert m4.pick_slot(0) == m4.free_slots(0)[0]
 
 
 @test
@@ -4804,25 +4705,23 @@ def an_exact_opening_that_failed_is_not_played_again_but_new_openings_stay_possi
     m, k = _opening_model_named(rec)
     k.open_exact = dict(exact)
     m.apply_place_ok(0, 1, 300)
-    assert m.opening_blocked(1, 11) and not m.opening_blocked(1, 2) and not m.opening_blocked(1, 4)
-    assert m.pick_slot(1) != 11                                  # the best spot by the record is skipped, another one taken
-    assert m.pick_slot(1) in (2, 4, 6, 7, 8, 9, 10, 0, 3)
+    assert not m.opening_blocked(1, 11) and not m.opening_blocked(1, 2) and not m.opening_blocked(1, 4)
+    m.explore_prob = 0.0
+    assert m.pick_slot(1) == m.free_slots(1)[0]
     # the same opening with the towers bought the other way round is the same opening
     m2, k2 = _opening_model_named(rec)
     k2.open_exact = dict(exact)
     m2.apply_place_ok(1, 11, 300)
-    assert m2.opening_blocked(0, 1) and not m2.opening_blocked(0, 2)
-    # a first-tower spot is only blocked when that tower alone was a whole failed opening (it bought nothing else)
+    assert not m2.opening_blocked(0, 1) and not m2.opening_blocked(0, 2)
     m3, k3 = _opening_model_named(rec)
     k3.open_exact = {"tack_shooter|1": [0, 1]}
-    assert m3.opening_blocked(0, 1) and not m3.opening_blocked(0, 5)
-    assert m3.pick_slot(0) != 1
+    assert not m3.opening_blocked(0, 1) and 1 in m3.free_slots(0)
     # new openings are still tried: with exploring always on, every pick is a spot that has no failed opening behind it
     m4, k4 = _opening_model_named(rec, explore=1.0)
     k4.open_exact = dict(exact)
     m4.apply_place_ok(0, 1, 300)
     picks = {m4.pick_slot(1) for _ in range(80)}
-    assert 11 not in picks and len(picks) >= 2, picks
+    assert 11 in m4.free_slots(1) and len(picks) >= 1, picks
     # nothing is ever left without a spot: if every free spot would repeat a failed opening, the bot still places the tower
     m5, k5 = _opening_model_named(rec)
     m5.apply_place_ok(0, 1, 300)
@@ -4841,11 +4740,10 @@ def an_exact_opening_that_failed_is_not_played_again_but_new_openings_stay_possi
     m7.started = True
     m7.round_now = 0
     m7.learn_pops(lost=True)
-    assert k7.open_exact == {"desperado|4+tack_shooter|3": [0, 1]}, k7.open_exact
+    assert k7.open_exact == {}
     m8, _ = _opening_model_named(rec)
-    m8.k.open_exact = dict(k7.open_exact)
     m8.apply_place_ok(0, 3, 300)
-    assert m8.opening_blocked(1, 4)
+    assert not m8.opening_blocked(1, 4) and 4 in m8.free_slots(1)
 
 
 @test
@@ -4857,16 +4755,14 @@ def a_game_teaches_its_opening_unless_the_stop_key_cut_it_short():
     m.apply_place_ok(0, 7, 300)                         # bought after the first round: not part of the opening
     m.round_now = 0
     rep = m.learn_pops(lost=True)
-    assert k.open_rec["tack_shooter|2"] == [0, 1] and k.open_rec["desperado|5+tack_shooter|2"] == [0, 1], k.open_rec
-    assert "tack_shooter|7" not in k.open_rec and "lost within the first rounds" in rep, rep
+    assert k.open_rec == {}
+    assert "tack_shooter@2" in rep or "tower facts" in rep, rep
     m.round_now = 1
-    m.learn_pops(lost=False)                            # stopped after one round: says nothing
-    assert k.open_rec["tack_shooter|2"] == [0, 1]
+    m.learn_pops(lost=False)
+    assert k.open_rec == {}
     m.round_now = 9
-    rep = m.learn_pops(lost=True)                       # a long game gets past it
-    assert k.open_rec["desperado|5"] == [1, 2] and "got past it" in rep, (k.open_rec, rep)
-    m.learn_pops(lost=False)                            # still running at round 9 and then stopped: it did get past
-    assert k.open_rec["desperado|5"] == [2, 3]
+    rep = m.learn_pops(lost=True)
+    assert k.open_rec == {} and "desperado@5" in rep, rep
 
 
 @test
@@ -4889,9 +4785,10 @@ def a_fresh_seed_does_not_carry_the_opening_record_to_another_map():
         json.dump({"slot_eff": {"x|1": [1, 1]}, "open_rec": {"x|1": [1, 1]}, "type_eff": {"x": [1, 1]}}, f)
     assert train.seed_run_from(src, dst, logging.getLogger("t"), 27, fresh_slots=True)
     got = json.load(open(os.path.join(dst, "knowledge.json")))
-    assert "open_rec" not in got and got["slot_eff"] == {} and got["type_eff"] == {"x": [1, 1]}, got
-    assert train.seed_run_from(src, dst, logging.getLogger("t"), 27, fresh_slots=False)      # same map: the record is kept
-    assert json.load(open(os.path.join(dst, "knowledge.json")))["open_rec"] == {"x|1": [1, 1]}
+    assert "open_rec" not in got and "slot_eff" not in got and "type_eff" not in got, got
+    assert train.seed_run_from(src, dst, logging.getLogger("t"), 27, fresh_slots=False)      # same map: retired scores stay out
+    kept = json.load(open(os.path.join(dst, "knowledge.json")))
+    assert "open_rec" not in kept and "type_eff" not in kept
 
 
 @test
@@ -5215,13 +5112,10 @@ def the_dud_penalty_grows_with_the_cash_spent_on_the_dud():
     rec = Rec()
     ret, report = T.pop_lessons(env, rec, cfg)
     assert ret == 0.0 and rec.calls == [], (ret, rec.calls, report)
-    assert "banned for 0 pops" in report, report
-    bans = env.model.k.placement_bans
-    assert "dart_monkey|0" in bans and "sniper_monkey|1" in bans and "wizard_monkey|2" in bans, bans
-    assert "boomerang|3" not in bans                                                # it popped
+    assert "pops 0" in report and "banned" not in report, report
     later = BuildModel(cfg, env.model.k, np.random.default_rng(1))
     dart = names.index("dart_monkey")
-    assert 0 not in later.free_slots(dart) and 5 in later.free_slots(dart)         # banned on that slot, free on another
+    assert 0 in later.free_slots(dart) and 5 in later.free_slots(dart)
 
 
 @test
@@ -5274,12 +5168,10 @@ def the_network_picks_the_slot_with_one_action_per_tower_and_slot():
     m.apply_place_ok(dm, 3, 215)
     assert not m.mask(5000)[m.SLOT0:].reshape(T, S)[:, 3].any()                   # a taken slot is offered to nobody
     assert m.mask(100)[m.SLOT0:].reshape(T, S)[wz].sum() == 0                     # no money for a wizard: no wizard action
-    # before the first round a spot that would repeat an opening that already lost for good is left out ...
+    # A previous opening result does not remove a legal slot.
     m2 = BuildModel(cfg, Knowledge(None), np.random.default_rng(0))
     m2.k.open_exact["dart_monkey|4"] = [0, 1]
-    assert not m2.started and not m2.mask(5000)[m2.buy_action(dm, 4)] and m2.mask(5000)[m2.buy_action(dm, 5)]
-    m2.started = True
-    assert m2.mask(5000)[m2.buy_action(dm, 4)]                                    # ... and only then
+    assert not m2.started and m2.mask(5000)[m2.buy_action(dm, 4)] and m2.mask(5000)[m2.buy_action(dm, 5)]
     # the old way is still there
     cfg["episode"]["net_picks_slot"] = False
     m3 = BuildModel(cfg, Knowledge(None), np.random.default_rng(0))
@@ -5409,8 +5301,8 @@ def a_dud_lowers_the_value_of_that_tower_on_that_slot_at_once():
     after = ag.net.forward(x)[0]
     assert np.allclose(before, after)                                                # a dud bans the slot; it does not edit the weights
     assert ret == 0.0 and "lowered at once" not in (report or ""), report
-    assert "wizard_monkey|5" in m.k.placement_bans and "dart_monkey|6" in m.k.placement_bans
-    assert "dart_monkey|7" not in m.k.placement_bans                                 # that one popped
+    assert m.k.placement_bans == {}
+    assert 5 in BuildModel(cfg, m.k, np.random.default_rng(1)).free_slots(wz)
 
 
 @test
@@ -5457,37 +5349,13 @@ def a_tower_its_spot_and_its_upgrade_path_are_recorded_as_one_value():
     for tw, tiers, pops in zip(m.towers, ([0, 0, 3], [0, 0, 3], [0, 0, 0]), (3000, 0, 100)):
         tw.tiers, tw.pops, tw.pops_spent, tw.pops_round, tw.placed_round = list(tiers), pops, 1000, 12, 2
     m.towers[2].spent = m.towers[2].pops_spent = 200
-    m.learn_pops()
-    # the same tower type on two spots, taken down the same path: two separate records
-    assert k.combo_eff["wizard_monkey|3|2"][0] > 0 and k.combo_eff["wizard_monkey|5|2"][0] == 0
-    assert k.combo_eff["dart_monkey|8|-"][0] > 0                                  # never upgraded: its own key
-    assert k.build_eff["wizard_monkey|0-0-3"][1] == 2 and k.build_eff["dart_monkey|0-0-0"][0] > 0
-    assert m.combo_value("wizard_monkey", 3, [0, 1, 4]) == k.combo_eff["wizard_monkey|3|2"]   # same main path: same record
-    assert m.combo_value("wizard_monkey", 3, [3, 0, 0]) is None                   # another path on that spot: not measured yet
-    # a later game: the same wizard spot taken down ANOTHER path is a record of its own, the first one is untouched
-    before = list(k.combo_eff["wizard_monkey|3|2"])
-    for tw in m.towers[:1]:
-        tw.tiers, tw.pops, tw.pops_spent, tw.pops_round = [4, 0, 1], 0, 1000, 14
-    m.learn_pops()
-    assert k.combo_eff["wizard_monkey|3|0"][0] == 0 and k.combo_eff["wizard_monkey|3|2"] == before
-    assert k.build_eff["wizard_monkey|4-0-1"][0] == 0 and k.build_eff["wizard_monkey|0-0-3"][1] == 3
-    assert k.slot_eff["wizard_monkey|3"][1] == 2 and k.path_eff["wizard_monkey|2"][1] >= 1   # the separate records still go on
-    # it is kept across a restart
+    rep = m.learn_pops()
+    assert "wizard_monkey@3" in rep and "pops 3000" in rep and "pops 0" in rep, rep
+    assert k.combo_eff == {} and k.build_eff == {}
     k.save()
-    k2 = Knowledge(kpath)
-    assert k2.combo_eff == k.combo_eff and k2.build_eff == k.build_eff
-    # a map change forgets spots by number, and so does the combined record
-    k2.combo_eff["wizard_monkey|40|1"] = [10.0, 3]
-    k2.combo_eff["wizard_monkey|2|1"] = [10.0, 3]
-    k2.save()
-    runs = tempfile.mkdtemp()
-    os.makedirs(os.path.join(runs, "r"))
-    with open(os.path.join(runs, "r", "knowledge.json"), "w", encoding="utf-8") as f:
-        json.dump({"combo_eff": dict(k2.combo_eff)}, f)
-    C.forget_big_slot_stats(runs, "r", 30)
-    with open(os.path.join(runs, "r", "knowledge.json"), encoding="utf-8") as f:
-        left = json.load(f)["combo_eff"]
-    assert "wizard_monkey|40|1" not in left and "wizard_monkey|2|1" in left and "wizard_monkey|3|2" in left, left
+    saved = json.load(open(kpath, encoding="utf-8"))
+    assert "combo_eff" not in saved and "build_eff" not in saved
+    assert Knowledge(kpath).combo_eff == {}
 
 
 @test
@@ -6010,45 +5878,16 @@ def towers_are_graded_on_pops_per_dollar_per_round_and_support_towers_on_what_th
             self.calls.append((step, amount))
 
     env, rec = Env(m), Rec()
-    _total, report = apply_job_grades(env, rec, cfg, ended=True)
-    paid = {}
-    for step, amount in rec.calls:
-        paid[step] = paid.get(step, 0.0) - amount          # punish takes a positive amount off
-    assert abs(paid[short.step] - 20.0) < 1e-6, paid       # five rounds of that rate hits the cap
-    assert 1.0 < paid[long.step] < 2.0, paid               # ninety rounds of the same total is a small score
-    assert paid[short.step] > paid[long.step] * 8
-    assert 4 not in paid                                    # 0 pops is a zero, not a fine
-    assert abs(paid[1] - 1.5) < 1e-6, paid                  # one popping neighbor inside the circle at the end
-    assert 7 not in paid                                    # off-track glue, including its upgrades, scores 0
-    assert abs(paid[glue.step] - 5.2) < 1e-6, (paid, report)
-    assert "off the track" in report and "village@0" in report, report
-    from btd6ai.rewardlog import render_reward_update
-    text = render_reward_update(env.reward_rows)
-    assert "Tack Shooter (0-0-0): 0 + 20 = 20, slot 1, 200 pops per $1,000 per round over 5 rounds" in text, text
-    assert "Bomb Shooter (0-0-0): 0 + 0 = 0, slot 3, popped nothing, so this scores 0" in text, text
-    assert "Monkey Village (0-0-0): 0 + 1.5 = 1.5, slot 0, 1 popping neighbor inside the circle at the end" in text, text
-    assert "Glue Gunner (0-0-0): 0 + 0 = 0, slot 8, off the track, so this scores 0" in text, text
-    assert "Glue Gunner (2-2-0): 0 + 5.2 = 5.2, slot 4, earlier games with this glue lasted longer than other games, and more of them got past the lead round" in text, text
-    # a lead death comes off the towers that were out and cannot pop lead. The bomb can. The bare tack cannot.
+    total, report = apply_job_grades(env, rec, cfg, ended=True)
+    assert total == 0.0 and rec.calls == []
+    assert "tack_shooter@1" in report and "pops 3000" in report and "monkey_village@0" in report, report
+    assert short.pops == long.pops == 3000
     board = BuildModel(cfg, Knowledge(None), np.random.default_rng(1))
     board.apply_place_ok(names.index("dart_monkey"), 0, 200)
-    dart = board.towers[-1]
-    dart.step, dart.pops, dart.spent = 1, 10, 200
-    dart.placed_round, dart.pops_round = 6, 20
-    board.apply_place_ok(names.index("bomb_shooter"), 2, 525)
-    bomb = board.towers[-1]
-    bomb.step, bomb.pops, bomb.spent = 2, 10, 525
-    bomb.placed_round, bomb.pops_round = 6, 20
     env2, rec2 = Env(board), Rec()
     env2.lost_to = ["Lead"]
-    env2.death_round = 28
-    apply_job_grades(env2, rec2, cfg, ended=True)
-    fined = {step for step, amount in rec2.calls if amount > 0}
-    assert dart.step in fined and bomb.step not in fined, rec2.calls
-    dart_line = next(line for line in render_reward_update(env2.reward_rows).splitlines() if line.startswith("Dart Monkey"))
-    assert " - " in dart_line and "could not pop the Lead that ended the game" in dart_line, dart_line
-    bomb_line = next(line for line in render_reward_update(env2.reward_rows).splitlines() if line.startswith("Bomb Shooter"))
-    assert "could not pop the Lead" not in bomb_line, bomb_line
+    total2, report2 = apply_job_grades(env2, rec2, cfg, ended=True)
+    assert total2 == 0.0 and rec2.calls == [] and "dart_monkey@0" in report2
 
 
 @test
@@ -6157,26 +5996,24 @@ def the_score_is_rounds_lives_and_the_result_and_duds_are_constraints():
     m.apply_place_ok(dart, 1, 200)
     start = env.lives_at_start
     env._score_rounds(1, start - 1)
-    assert env.dud_startup == "dart_monkey|1", env.dud_startup
-    assert m.k.open_dud["dart_monkey|1"]["start"] == start
+    assert env.dud_startup == ""
     fresh = BuildModel(cfg, m.k, np.random.default_rng(1))
-    assert fresh.opening_blocked(dart, 1) and not fresh.opening_blocked(dart, 2)
+    assert not fresh.opening_blocked(dart, 1) and 1 in fresh.free_slots(dart)
 
     empty = SimEnv(cfg, Knowledge(None), np.random.default_rng(2))
     empty.reset()
     empty._score_rounds(1, empty.lives_at_start + 2)          # a life gain on round 1 is a dud startup too
-    assert empty.model.k.open_dud.get("none")
-    assert not empty.model.mask(10 ** 6)[0]                   # a tower can be bought, so that empty start is not offered
-    assert empty.model.mask(0)[0]                             # with no money, starting the round stays possible
+    assert empty.model.k.open_dud == {}
+    assert empty.model.mask(10 ** 6)[0]                       # an earlier life change does not block START
+    assert empty.model.mask(0)[0]
 
     for nm, slot in ((dart, 4), (glue, 5), (farm, 6), (village, 7)):
         m.apply_place_ok(nm, slot, 100)
         m.towers[-1].pops = 0
     banned = m.ban_zero_pops()
-    assert "dart_monkey|4" in banned
-    assert "glue_gunner|5" not in banned and "banana_farm|6" not in banned and "monkey_village|7" not in banned
+    assert banned == []
     again = BuildModel(cfg, m.k, np.random.default_rng(3))
-    assert 4 not in again.free_slots(dart) and 8 in again.free_slots(dart)
+    assert 4 in again.free_slots(dart) and 8 in again.free_slots(dart)
 
     tw = m.towers[0]
     tw.pops, tw.spent, tw.placed_round = 40, 200, 0
@@ -6246,6 +6083,120 @@ def a_settings_click_moves_with_the_screen_size():
     }
     adapt_cfg_to_screen(wide, 1920, 1200)
     assert wide["reset"]["restart"][0] == {"type": "click", "x": 1590, "y": 89}
+
+
+@test
+def reward_only_keeps_legacy_observation_and_raw_facts():
+    """Legacy 392 inputs stay exact. Pops, spend, and age are facts, not a score."""
+    from btd6ai import campaign as C
+    from btd6ai.scoring import Ledger
+    from btd6ai.heroes import hero_by_id, tower_spec
+    cfg = make_cfg(12)
+    cfg["towers"] = [dict(t) for t in C.TOWER_LIST]
+    cfg["towers"].append(tower_spec(hero_by_id("silas"), True))
+    cfg["screen"] = {"w": 1920, "h": 1080}
+    m = BuildModel(cfg, Knowledge(None), np.random.default_rng(0))
+    assert m.obs_dim == 392 and m.board_slots == 16
+    names = [t["name"] for t in cfg["towers"]]
+    dart = names.index("dart_monkey")
+    village = names.index("monkey_village")
+    m.apply_place_ok(dart, 1, 200)
+    m.apply_place_ok(village, 2, 1200)
+    tw = m.towers[0]
+    tw.pops, tw.spent, tw.placed_round, tw.pops_round = 0, 200, 0, 2
+    tw.tiers = [1, 0, 2]
+    tw.target = 2
+    m.towers[1].pops = None
+    m.towers[1].spent = 1200
+    m.towers[1].placed_round = 1
+    before = m.features(500, 180, 3).copy()
+    board = 7 + 5 * m.T + m.n_target + m.n_threat
+    assert before.shape == (392,)
+    assert before[board] == 1.0 and before[board + 4] == 1.0 and before[board + 5] == 0.0
+    assert before[board + 13] == 1.0 and before[board + 17] == 0.0          # village counter unknown
+    # A later reading must not rewrite an earlier observation.
+    earlier = before.copy()
+    tw.pops = 40
+    later = m.features(500, 180, 4)
+    assert np.array_equal(earlier, before)
+    assert later[board + 5] > 0
+    # Low or zero pops stay legal on that slot and on another slot.
+    m.k.drop_retired()
+    fresh = BuildModel(cfg, m.k, np.random.default_rng(1))
+    fresh.explore_prob = 0.0
+    assert fresh.pick_slot(dart) == fresh.free_slots(dart)[0]
+    assert not fresh.opening_blocked(dart, 1)
+    assert fresh.ban_zero_pops() == []
+    assert np.allclose(fresh.slot_prior_matrix(), 0)
+    led = Ledger()
+    led.add(1)
+    assert abs(led.total() - 1.1) < 1e-9
+    led.add(1, lives_lost=1)
+    assert abs(led.total() - (1.1 + 1.0 - 0.1)) < 1e-9
+
+    v2 = dict(cfg)
+    v2["observation"] = {
+        "obs_dim": 1144,
+        "obs_schema": "7+5T+T_target+9_threat+64*13+64*2_age_v2",
+        "board_slots": 64,
+        "tower_feats": 13,
+        "preprocessing": "legacy-screen-normalized-v1+reward-only-raw-v2",
+    }
+    raw = BuildModel(v2, Knowledge(None), np.random.default_rng(0))
+    assert raw.obs_dim == 1144 and raw.board_slots == 64 and raw.n_actions == m.n_actions
+    m.towers[0].pops, m.towers[0].pops_round = 0, 2
+    raw.apply_place_ok(dart, 1, 200)
+    raw.apply_place_ok(village, 2, 1200)
+    raw.towers[0].pops, raw.towers[0].spent = 0, 200
+    raw.towers[0].placed_round, raw.towers[0].pops_round = 0, 2
+    raw.towers[0].tiers, raw.towers[0].target = [1, 0, 2], 2
+    raw.towers[1].pops = None
+    raw.towers[1].spent, raw.towers[1].placed_round = 1200, 1
+    legacy = m.features(500, 180, 3)
+    same = raw.features(500, 180, 3)
+    assert same.shape == (1144,)
+    assert np.allclose(same[:392], legacy[:392])
+    sniper = names.index("sniper_monkey")
+    for i in range(18):
+        raw.apply_place_ok(sniper, 3 + (i % 8), 300 + i)
+        raw.towers[-1].placed_round = 1
+        raw.towers[-1].pops = 10 + i
+        raw.towers[-1].pops_round = 2
+        raw.towers[-1].spent = 300 + i
+    obs = raw.features(500, 180, 3)
+    assert obs[184 + 13 * 16] == 1.0                         # 17th tower is present only on v2
+    assert len({(tw.pops, tw.spent, tw.placed_round) for tw in raw.towers}) > 3
+    age_at = 184 + 64 * 13
+    assert age_at == 1016
+    assert abs(obs[age_at] - 3 / raw.max_round) < 1e-6
+    assert abs(obs[age_at + 1] - 1 / raw.max_round) < 1e-6  # read on round 2, now round 3
+    assert obs[age_at + 2 * 20] == -1.0 and obs[age_at + 2 * 20 + 1] == -1.0
+    sold = raw.towers.pop(0)
+    raw.taken.discard(sold.slot)
+    after = raw.features(500, 180, 3)
+    assert after[184] == 1.0
+    assert after[184 + 1] != obs[184 + 1] or after[184 + 6] != obs[184 + 6]
+
+
+@test
+def stale_effectiveness_knowledge_is_ignored():
+    import tempfile
+    path = os.path.join(tempfile.mkdtemp(), "knowledge.json")
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump({
+            "place_cost": {"dart_monkey": 215},
+            "slot_eff": {"dart_monkey|1": [99.0, 4]},
+            "type_eff": {"dart_monkey": [99.0, 4]},
+            "placement_bans": {"dart_monkey|1": {"n": 1}},
+            "open_dud": {"none": {"n": 1}},
+        }, fh)
+    k = Knowledge(path)
+    assert k.place_cost["dart_monkey"] == 215
+    assert k.slot_eff == {} and k.placement_bans == {} and k.open_dud == {}
+    k.save()
+    saved = json.load(open(path, encoding="utf-8"))
+    assert "slot_eff" not in saved and "placement_bans" not in saved
+    assert saved["place_cost"]["dart_monkey"] == 215
 
 
 if __name__ == "__main__":

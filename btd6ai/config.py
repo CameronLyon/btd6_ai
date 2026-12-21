@@ -55,10 +55,10 @@ DEFAULT_CONFIG = {
         "enabled": True,
         "per_round": 2,         # at most this many switches between two START presses
     },
-    "pops": {                   # learn from each tower's pop counter (shown under its name when selected)
+    "pops": {                   # read each tower's pop counter once, after the game ends
         "enabled": True,
-        "every": 5,             # sample all towers every N rounds ...
-        "low_lives_frac": 0.4,  # ... and once more when lives fall below this fraction (a loss may be near)
+        "every": 5,             # kept so an old config still loads; rounds no longer trigger a scan
+        "low_lives_frac": 0.4,  # kept so an old config still loads; low lives no longer trigger a scan
         "y": 96, "h": 38,       # strip under the panel title, physical px
         "left_cx": 226, "right_cx": 1443,   # horizontal centre of the info panel when it is on the left / right
         "half_w": 110,
