@@ -82,7 +82,7 @@ class RealEnv(BaseEnv):
             # first look: allow up to 30 s so a round that is still running (3x speed) can finish
             st = g.wait_state(("idle", "defeat", "victory", "paused"), timeout=30 if attempt == 0 else 10)
             if st == "paused":
-                log.info("pause menu is open - pressing Escape")
+                log.info("pause menu is open - clicking Continue")
                 g.dismiss_pause()
                 continue
             if st in ("defeat", "victory"):
@@ -992,7 +992,7 @@ class RealEnv(BaseEnv):
                 # $160 upgrade with $200 coming in reads as the bank going UP). The button can: its price moves on to the next tier.
                 bought_by_button = self._button_moved(path, seen_price, tw.tiers[path] + 1)
         finally:
-            g.deselect()      # Escape closes the panel (it covers other slots and the pop digits)
+            g.deselect()      # click off and verify the panel closed (it covers other slots and the pop digits)
         # What the button said beats a remembered price that income may have skewed: a stale $500 in memory for a $205 upgrade
         # made a real $205 drop look too small to be a purchase (seen live: the record of the tower fell a tier behind).
         ref = seen_price if seen_price else known

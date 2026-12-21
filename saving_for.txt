@@ -1,1 +1,5 @@
-Bot stopped.
+WANTS:
+   buy a new Mermonkey on slot 12
+   costs $325 | bank $33 | $292 short (a guess, not saving)
+
+round 15 | game 1 | 12:07:30

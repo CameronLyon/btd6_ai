@@ -1322,39 +1322,50 @@ def click_off_spots_avoid_the_panels():
 
 
 @test
-def closing_the_upgrade_panel_presses_escape():
-    """Pop counts open the upgrade panel. Leaving it presses Escape, and a settings menu gets a second Escape."""
-    from btd6ai.game_io import Game
+def closing_the_upgrade_panel_clicks_the_nearest_obstacle():
+    """Pop counts open the upgrade panel. Leaving it clicks the center of the obstacle nearest the map center."""
+    from btd6ai.game_io import Game, closest_obstacle_center, obstacle_click_from_grids
     g = Game.__new__(Game)
     g.screen = type("S", (), {"w": 2880})()
     g.cfg = {"screen": {"w": 2880}}
     g.tm = {"key_hold": 0.0}
     assert g.panel_dismiss_at() == (1440, 80)
-    keys = []
-    g.press_escape = lambda: keys.append("esc")
-    g.sleep = lambda s: None
-    g.panel_open = lambda: None
-    g.pause_restart_at = lambda frame=None: None
-    assert g.deselect() is True and keys == []
 
-    state = {"panel": "left", "settings": False}
-    def panel_open():
-        return state["panel"]
-    def pause_restart_at(frame=None):
-        return (10, 10) if state["settings"] else None
-    def press_escape():
-        keys.append("esc")
-        if state["panel"] is not None:
-            state["panel"] = None
-            state["settings"] = True          # this Escape closed the panel and opened settings
-        else:
-            state["settings"] = False
-    g.panel_open = panel_open
-    g.pause_restart_at = pause_restart_at
-    g.press_escape = press_escape
-    keys.clear()
-    assert g.deselect() is True and keys == ["esc", "esc"]
-    assert state["panel"] is None and state["settings"] is False
+    xs = [100, 200, 300, 400, 500, 600, 700]
+    ys = [100, 200, 300, 400, 500]
+    land = np.ones((5, 7), dtype=bool)
+    water = np.zeros((5, 7), dtype=bool)
+    land[1:4, 0] = False            # side obstacle, kept apart by the land in column 1
+    land[1:4, 2:5] = False          # center obstacle
+    pt = obstacle_click_from_grids(land, water, xs, ys, [], (400, 300), slots=[[200, 300]], clearance=40)
+    assert pt == (400, 300), pt
+    # a ring of obstacle cells around land: the mean falls on the land, so the click snaps onto the ring
+    land2 = np.ones((5, 7), dtype=bool)
+    land2[1:4, 2:5] = False
+    land2[2, 3] = True
+    pt = obstacle_click_from_grids(land2, water, xs, ys, [], (400, 300), slots=[], clearance=40)
+    assert pt != (400, 300) and not land2[ys.index(pt[1]), xs.index(pt[0])], pt
+
+    cfg = make_cfg(8)
+    cfg["run_name"] = "skull_tweak__test"
+    cfg["screen"] = {"w": 2880, "h": 1800}
+    cfg["slots"] = json.load(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "maps", "skull_tweak.json"), encoding="utf-8"))["slots"]
+    live = closest_obstacle_center(cfg)
+    assert live is not None
+    assert 700 <= live[0] <= 1700 and 500 <= live[1] <= 1300, live
+    assert min(((live[0] - a) ** 2 + (live[1] - b) ** 2) ** 0.5 for a, b in cfg["slots"]) > 80, live
+
+    clicks, keys = [], []
+    state = {"panel": "left"}
+    g.cfg = cfg
+    g._obstacle_click = live
+    g.panel_dismiss_at = lambda: live
+    g.click = lambda x, y: clicks.append((x, y)) or state.update(panel=None)
+    g.key = lambda k: keys.append(k)
+    g.sleep = lambda s: None
+    g.panel_open = lambda: state["panel"]
+    assert g.deselect() is True and clicks == [live] and keys == []
+    assert state["panel"] is None
 
 
 @test
