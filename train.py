@@ -76,13 +76,36 @@ def _distributed_requested(args, cfg):
     return bool((cfg.get("distributed") or {}).get("enabled"))
 
 
+def _launch_mode(runs):
+    path = os.path.join(runs, "_ui", "launch_mode.json")
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _fast_forward_mod_requested(args, cfg):
+    data = _launch_mode(getattr(args, "runs", "runs"))
+    if "fast_forward_mod" in data:
+        return bool(data.get("fast_forward_mod"))
+    return bool((cfg.get("game") or {}).get("fast_forward_mod"))
+
+
+def _map_switched_flag(runs):
+    return os.path.join(runs, "_ui", "map_switched")
+
+
 def _write_launch_mode(runs, distributed):
     folder = os.path.join(runs, "_ui")
     os.makedirs(folder, exist_ok=True)
     path = os.path.join(folder, "launch_mode.json")
+    data = _launch_mode(runs)
+    data["distributed"] = bool(distributed)
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump({"distributed": bool(distributed)}, fh)
+        json.dump(data, fh)
     os.replace(tmp, path)
 
 
@@ -669,6 +692,14 @@ def train_session(args, cfg, stop, deadline, stage, completed=()):
     Returns {"code": exit code, "won": bool}."""
     run_name = cfg["run_name"] + ("_sim" if args.sim else "")
     distributed = _distributed_requested(args, cfg)
+    cfg.setdefault("game", {})["fast_forward_mod"] = _fast_forward_mod_requested(args, cfg)
+    flag = _map_switched_flag(args.runs)
+    if os.path.isfile(flag):
+        cfg["game"]["map_switched"] = True
+        try:
+            os.remove(flag)
+        except OSError:
+            pass
     if distributed:
         from btd6ai.dist.paths import local_dir, safe_id
         map_id = safe_id((cfg.get("distributed") or {}).get("map_id") or "skull_tweak", "map id")

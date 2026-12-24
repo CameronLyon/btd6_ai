@@ -506,6 +506,17 @@ def test_disk_and_archive():
                          "knowledge_delta.json", "result.json", "diagnostics.json", "pops.jsonl", "towers.json"):
             check(required in names, required)
         check("screenshot" not in names, names)
+        jpeg = b"\xff\xd8" + b"\x00" * 64
+        pictured, man = build_zip(meta, [{"i": 0}], {"events": []}, [], {"steps": []}, {"keys": {}},
+                                  {"outcome": "victory", "partial": False}, {"flags": []}, arrays, highlight=jpeg)
+        with zipfile.ZipFile(io.BytesIO(pictured)) as zf:
+            check("highlight.jpg" in zf.namelist(), zf.namelist())
+            check(zf.read("highlight.jpg") == jpeg, "highlight bytes changed")
+        check(man["files"]["highlight.jpg"]["bytes"] == len(jpeg), man["files"].get("highlight.jpg"))
+        bare, _ = build_zip(meta, [{"i": 0}], {"events": []}, [], {"steps": []}, {"keys": {}},
+                            {"outcome": "abort", "partial": True}, {"flags": []}, arrays)
+        with zipfile.ZipFile(io.BytesIO(bare)) as zf:
+            check("highlight.jpg" not in zf.namelist() and "highlight.png" not in zf.namelist(), zf.namelist())
         # More replay rows than the server will train: the replay is left out and the game is partial.
         class _Replay:
             cap = 9000

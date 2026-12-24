@@ -1460,6 +1460,8 @@ class DistSession:
         self.game_id = str(uuid.uuid4())
         self.game_started = time.time()
         self.in_game = True
+        env._highlight = {"runs": self.runs, "game_id": self.game_id}
+        env._highlight_taken = False
         self.frozen = {
             "model_id": str((self.active or {}).get("model_id") or ""),
             "model_sha256": str((self.active or {}).get("sha256") or self.cache.model_sha()),
@@ -1595,10 +1597,18 @@ class DistSession:
             "summary": result or {},
         }
         diagnostics = recorder.diagnostics(outcome)
+        highlight = None
+        if outcome in ("victory", "defeat"):
+            try:
+                from btd6ai.dist.highlight import load_highlight
+                highlight = load_highlight(self.runs, meta["game_id"])
+            except Exception as exc:
+                self.log.warning("highlight photo could not be read (%s); uploading without it", exc)
+                highlight = None
         try:
             blob, manifest = build_zip(
                 meta, recorder.actions, {"events": recorder.towers}, recorder.pops, rewards,
-                delta, result_body, diagnostics, arrays)
+                delta, result_body, diagnostics, arrays, highlight=highlight)
             dest = os.path.join(cache_dir(self.runs, meta["map_id"], "games"), meta["game_id"] + ".zip")
             write_zip(dest, blob)
         except DiskGuard as exc:
@@ -1626,6 +1636,7 @@ class DistSession:
             self.log.error("could not update the upload journal; the zip at %s is kept", dest)
         self._upload_game(meta["map_id"], meta["game_id"])
         self._note_archive(outcome, partial)
+        env._highlight = None
         self.game_id = ""
         self.recorder = None
         self.hud["task"] = "between games"
@@ -1684,6 +1695,11 @@ class DistSession:
             self.journal.upsert(row)
         except DiskGuard:
             self.log.error("receipt could not be journaled; the zip is kept and will be offered again")
+        try:
+            from btd6ai.dist.highlight import drop_highlight
+            drop_highlight(self.runs, row.get("game_id") or "")
+        except Exception:
+            pass
 
     def _reconcile_upload(self, row, game_id, digest, map_id, blob):
         """A lost receipt can be closed from the status route without posting the zip again."""
@@ -1750,6 +1766,7 @@ class DistSession:
             "X-Game-Id": send_game,
             "X-Map-Id": send_map,
             "X-Sha256": digest,
+            "X-Content-SHA256": digest,
         }
         if send_fp:
             headers["X-Fingerprint"] = send_fp

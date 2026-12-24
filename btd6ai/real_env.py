@@ -18,6 +18,18 @@ log = logging.getLogger("env")
 TAKE_AIM_SECS = 15.0     # how long Desperado's Take Aim buff lasts on the tower it was aimed at
 
 
+def _banana_digit(old, new):
+    """True when `new` is `old` with one extra digit stuck on the end.
+
+    The banana icon sits in the cash box. '$186' then reads as 1867, and '$629' as 6291.
+    """
+    try:
+        before, after = str(int(old)), str(int(new))
+    except (TypeError, ValueError):
+        return False
+    return len(after) == len(before) + 1 and after.startswith(before) and int(old) > 0
+
+
 class RealEnv(BaseEnv):
     def __init__(self, cfg, knowledge, rng, stop_check=None, calib_dir="calibration"):
         # Tests swap in a fake Game. Those configs are already in the pixels the fake screen uses.
@@ -35,6 +47,11 @@ class RealEnv(BaseEnv):
         self.tm = cfg["timing"]
         self.start_money = cfg["game"]["start_money"]
         self._ff = False   # is fast-forward on? The button looks identical at 1x and 3x, so we track it ourselves
+        self._ff_mod_boot = True          # first game of this trainer run: the fast-forward mod still needs F1
+        self._last_won = False            # a win leaves the map, which turns the mod back off
+        self.panel_tiers = None
+        self._field_frame = None          # last playing-field frame, kept for the end-of-game highlight
+        self._field_live = False          # True when that frame was taken while a round was running
         # first game of this run: the game on screen may be a leftover (see _reset_game) - except when the campaign
         # has just launched it from the menu and checked the start money itself
         self._unverified = not cfg["game"].get("fresh_launch", False)
@@ -63,6 +80,38 @@ class RealEnv(BaseEnv):
         if rng and first and int(rng[0]) != first:
             return "round %s, a new game starts at round %s" % (rng[0], first)
         return ""
+
+    def _fast_forward_mod_on(self):
+        return bool((self.cfg.get("game") or {}).get("fast_forward_mod"))
+
+    def _maybe_fast_forward_mod(self):
+        """Press F1 only when the mod would otherwise be off: trainer boot, map switch, or after a win.
+
+        F1 is a toggle. A loss restarts the same map and leaves the mod on, so another press would turn it off.
+        """
+        if not self._fast_forward_mod_on():
+            return
+        switched = bool((self.cfg.get("game") or {}).get("map_switched"))
+        if not (self._ff_mod_boot or switched or self._last_won):
+            return
+        g = self.game
+        try:
+            front = getattr(g, "bring_to_front", None)
+            if front is not None:
+                front()
+            else:
+                g.focus()
+            with actions.doing("fast forward mod"):
+                g.key("f1")
+            g.sleep(0.25)
+            why = "trainer started" if self._ff_mod_boot else ("map switched" if switched else "after a win")
+            log.info("fast-forward mod: pressed F1 (%s)", why)
+        except Exception as exc:
+            log.warning("fast-forward mod: could not press F1 (%s)", exc)
+        self._ff_mod_boot = False
+        self._last_won = False
+        if switched:
+            self.cfg.setdefault("game", {})["map_switched"] = False
 
     def _reset_game(self):
         g = self.game
@@ -110,6 +159,7 @@ class RealEnv(BaseEnv):
                     log.info("test mode: playing the game on screen ($%s, %s lives), not checking it against a mode",
                              money, lives)
                     self._remember_hud(money, lives)
+                    self._maybe_fast_forward_mod()
                     return money, lives
                 if self._unverified:
                     # Money alone can't tell a fresh game from a leftover one (a game stopped mid-way happened to hold
@@ -125,6 +175,7 @@ class RealEnv(BaseEnv):
                 if abs(money - self.start_money) <= 0.1 * self.start_money:
                     lives = g.read_lives(default=self.cfg["game"]["start_lives"])
                     self._remember_hud(money, lives)
+                    self._maybe_fast_forward_mod()
                     return money, lives
                 log.warning("Play button visible but money is %s (expected ~%s) - a game is already in progress",
                             money, self.start_money)
@@ -159,6 +210,11 @@ class RealEnv(BaseEnv):
         balance is estimated as before - expect_spend and self.money_estimated is set; the caller must then confirm from the
         screen that the purchase really happened. Without `expect_spend` the error is raised as before."""
         g = self.game
+        # A tower on the right opens its panel on the left, and that panel covers the cash counter.
+        # Seen live: Silas's panel was open and every money look failed, including the read after his purchase.
+        closer = getattr(g, "ensure_closed", None)
+        if closer is not None:
+            closer()
         expect_spend = getattr(self, "_expect_spend", None)
         self._expect_spend = None
         self.income_jump = False
@@ -349,6 +405,99 @@ class RealEnv(BaseEnv):
             book = self.target_mismatches
         book.append(mismatch)
 
+    def _keep_field_frame(self, frame, live=False):
+        """Remember a frame of the playing field while the map is visible.
+
+        A frame from a running round is kept ahead of a later between-round frame, so the
+        highlight still shows the bloons that were on the track.
+        """
+        if frame is None or getattr(frame, "size", 0) == 0:
+            return
+        if getattr(self, "_field_live", False) and not live:
+            return
+        side = None
+        panel = getattr(self.game, "_panel_side", None)
+        if callable(panel):
+            try:
+                side = panel(frame)
+            except Exception:
+                side = None
+        if side:
+            return
+        self._field_frame = frame.copy()
+        self._field_live = bool(live)
+
+    def _poll_state(self):
+        """Read the screen once, and keep the frame when the playing field is showing."""
+        g = self.game
+        frame = None
+        grab = getattr(g, "frame", None)
+        if callable(grab):
+            try:
+                frame = grab()
+            except Exception:
+                frame = None
+        try:
+            st = g.state(frame) if frame is not None else g.state()
+        except TypeError:
+            st = g.state()
+        if frame is not None and st in ("idle", "other"):
+            self._keep_field_frame(frame, live=(st == "other"))
+        return st
+
+    def _capture_highlight(self):
+        """Photograph the playing field once, before Review Map or any tower click.
+
+        The Victory or Defeat card covers the field, so that screen is never saved. The photo is
+        the last field frame kept while the round was running, or the field now if it is visible.
+        If neither is ready yet, capture waits for Review Map. A missing photo must not stop the
+        game or the upload.
+        """
+        info = getattr(self, "_highlight", None)
+        if not info or getattr(self, "_highlight_taken", False):
+            return
+        runs, game_id = info.get("runs"), info.get("game_id")
+        if not runs or not game_id:
+            return
+        try:
+            from btd6ai.dist.highlight import highlight_path, save_highlight
+            if os.path.isfile(highlight_path(runs, game_id)):
+                self._highlight_taken = True
+                return
+            st = None
+            frame = None
+            try:
+                frame = self.game.frame()
+                st = self.game.state(frame)
+            except Exception:
+                try:
+                    st = self.game.state()
+                except Exception:
+                    st = None
+            chosen = None
+            kept = getattr(self, "_field_frame", None)
+            if kept is not None and (st in ("victory", "defeat") or getattr(self, "_field_live", False)):
+                chosen = kept
+            elif st in ("idle", "other") and frame is not None:
+                chosen = frame
+            elif kept is not None:
+                chosen = kept
+            if chosen is None:
+                if st in ("victory", "defeat"):
+                    log.info("highlight photo waiting: the %s card covers the field", st)
+                    return
+                log.warning("highlight photo was not saved for game %s", game_id)
+                self._highlight_taken = True
+                return
+            self._highlight_taken = True
+            path = save_highlight(runs, game_id, chosen)
+            if not path:
+                log.warning("highlight photo was not saved for game %s", game_id)
+                return
+            log.info("highlight photo saved: %s", path)
+        except Exception as exc:
+            log.warning("highlight photo failed: %s", exc)
+
     def _review_pops(self):
         """Read the final pop counters after the game ends.
 
@@ -357,6 +506,7 @@ class RealEnv(BaseEnv):
         board is left unread instead of clicking every tower through the card.
         """
         g = self.game
+        self._capture_highlight()
         st = g.state()
         if st == "victory":
             self._read_victory_pops()
@@ -393,6 +543,7 @@ class RealEnv(BaseEnv):
             return
         if first:
             save_debug_image("review_open.png", g.frame())
+        self._capture_highlight()          # Review Map shows the field if no earlier frame was kept
         try:
             self.sample_pops()
         finally:
@@ -434,7 +585,7 @@ class RealEnv(BaseEnv):
         self.hud_lives = int(lives)
         try:
             pair = self.game.read_round_range()
-        except GameStateError:
+        except (GameStateError, AttributeError):
             pair = None
         if pair:
             self.hud_round, self.hud_last = int(pair[0]), int(pair[1])
@@ -442,7 +593,10 @@ class RealEnv(BaseEnv):
     def _publish_hud(self, force=False):
         """Read cash, lives and the round, and send them to the panel. A bad read keeps the previous number."""
         g = self.game
-        hud = g.peek_hud()
+        peek = getattr(g, "peek_hud", None)
+        if peek is None:
+            return
+        hud = peek()
         money, lives, rnd = hud.get("money"), hud.get("lives"), hud.get("round")
         if money is not None and 0 <= int(money) <= 500000:
             self.hud_money = int(money)
@@ -488,6 +642,9 @@ class RealEnv(BaseEnv):
         rise (the old figure was the misread). Two looks that disagree: keep the lower one, and skip the buy.
         """
         old = int(self.money)
+        closer = getattr(getattr(self, "game", None), "ensure_closed", None)
+        if closer is not None:
+            closer()
         a = self._peek_cash()
         if a is None or not (0 <= int(a) <= 500000):
             return self.money
@@ -503,7 +660,23 @@ class RealEnv(BaseEnv):
         tol = max(20, int(0.05 * max(a, b)))
         if abs(a - b) > tol:
             log.info("cash reads disagreed ($%d and $%d) - planning on $%d", a, b, min(a, b))
-        return self._set_bank(min(a, b))
+            return self._set_bank(min(a, b))
+        agreed = min(a, b)
+        # '$186' read twice as '$1867' is the banana beside the digits, not income. Confirm with a full read.
+        if _banana_digit(old, agreed):
+            full = None
+            reader = getattr(self.game, "read_money", None)
+            if reader is not None:
+                try:
+                    full = reader()
+                except Exception:
+                    full = None
+            if full is not None and not _banana_digit(old, int(full)):
+                log.info("cash look $%d was the counter with an extra digit - full read is $%d", agreed, int(full))
+                return self._set_bank(int(full))
+            log.info("cash look $%d looks like $%d with an extra digit - keeping $%d", agreed, old, old)
+            return self.money
+        return self._set_bank(agreed)
 
     def _confirmed_money(self, fallback):
         """The balance the next buys are planned on. `fallback` is the end-of-round read; a fresh look drops a high misread."""
@@ -775,7 +948,10 @@ class RealEnv(BaseEnv):
         if hero is not None:
             blocked.append(tuple(self._point(hero)))
         step = int(getattr(self, "_valid_step", 60) or 60)
-        gap = max(40, int(step * 0.55))
+        # 40 px let a refused slot spend all 29 nearby tries on cells the game still refuses. Live, a Glue Gunner
+        # would not stand 80 px from a Skywarden, and the free cell 100 px away was never reached once two
+        # neighbours boxed the slot in. 90 px keeps the hunt on spots a tower can actually occupy.
+        gap = max(90, int(step * 0.55))
         gap2 = gap * gap
         ranked = sorted(pool, key=lambda p: (p[0] - x0) ** 2 + (p[1] - y0) ** 2)
         out = []
@@ -923,6 +1099,7 @@ class RealEnv(BaseEnv):
         self.select_failed = False
         self.wrong_panel = False
         self.last_upgrade_price = None         # the price printed on the button, when it could be read (see below)
+        self.panel_tiers = None                # owned levels re-read off the panel after this attempt
         sync = getattr(self, "sync_bank", None)
         if sync is not None:
             sync()
@@ -971,6 +1148,7 @@ class RealEnv(BaseEnv):
                 self.blameless_fail = True
                 self.wrong_panel = True
                 self.last_upgrade_price = None
+                self.panel_tiers = None
                 return False, before
             known = self.k.upg_cost.get(key)
             if seen_price is not None and seen_price > before:
@@ -981,6 +1159,7 @@ class RealEnv(BaseEnv):
                          path + 1, seen_price, before)
                 self.stats["price_skip"] = self.stats.get("price_skip", 0) + 1
                 self.blameless_fail = True
+                self.panel_tiers = self._read_panel_tiers()
                 return False, before
             # The three path hotkeys (comma, period, slash by default). The tower is already selected;
             # the upgrade button itself is not clicked.
@@ -991,8 +1170,17 @@ class RealEnv(BaseEnv):
                 # The money counter can not tell a purchase from a refusal while a round runs (pops pay in at the same moment: a
                 # $160 upgrade with $200 coming in reads as the bank going UP). The button can: its price moves on to the next tier.
                 bought_by_button = self._button_moved(path, seen_price, tw.tiers[path] + 1)
+            self.panel_tiers = self._read_panel_tiers()
         finally:
             g.deselect()      # click off and verify the panel closed (it covers other slots and the pop digits)
+        if self.panel_tiers is not None:
+            owned = int(self.panel_tiers[path])
+            was = int(tw.tiers[path])
+            if owned != was:
+                log.info("panel levels for %s@slot %s: %s (path %d was tier %d, now %d)",
+                         self.model.name(tw.t), tw.slot, self.panel_tiers, path + 1, was, owned)
+            # The pips are the tower's real levels. A purchase is whatever raised this path.
+            return owned > was, self._money_after(before) if owned > was else before
         # What the button said beats a remembered price that income may have skewed: a stale $500 in memory for a $205 upgrade
         # made a real $205 drop look too small to be a purchase (seen live: the record of the tower fell a tier behind).
         ref = seen_price if seen_price else known
@@ -1018,6 +1206,26 @@ class RealEnv(BaseEnv):
                 after = after2
                 ok = (before - after) >= max(20, 0.5 * ref if ref else 0)
         return ok, after
+
+    def _read_panel_tiers(self):
+        """Owned levels from the open tower panel. None when the pips cannot be read."""
+        reader = getattr(self.game, "read_upgrade_tiers", None)
+        if reader is None:
+            return None
+        try:
+            got = reader()
+        except Exception as exc:
+            log.warning("could not read the owned upgrade levels: %s", exc)
+            return None
+        if not got or len(got) != 3:
+            return None
+        try:
+            tiers = [int(v) for v in got]
+        except (TypeError, ValueError):
+            return None
+        if any(v < 0 or v > 5 for v in tiers):
+            return None
+        return tiers
 
     def _wrong_panel(self, path):
         """True when the last panel read (see _learn_prices) holds a price that fits no tier of this tower - and a second look at
@@ -1291,7 +1499,7 @@ class RealEnv(BaseEnv):
         last_hud = 0.0
         while True:
             g.sleep(tm["poll"])
-            st = g.state()
+            st = self._poll_state()
             if time.time() - last_hud >= 1.0:
                 last_hud = time.time()
                 self._publish_hud()
@@ -1430,7 +1638,7 @@ class RealEnv(BaseEnv):
         last_hud = 0.0
         while True:
             g.sleep(tm["poll"])
-            st = g.state()
+            st = self._poll_state()
             if time.time() - last_hud >= 1.0:
                 last_hud = time.time()
                 self._publish_hud()

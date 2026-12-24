@@ -1,4 +1,4 @@
-"""One ZIP per finished game. Screenshots and secrets stay out."""
+"""One ZIP per finished game. The optional highlight photo is the only screenshot allowed."""
 import io
 import json
 import os
@@ -91,8 +91,11 @@ def _json_bytes(obj):
     return (canonical(obj) + "\n").encode("utf-8")
 
 
-def build_zip(metadata, actions, towers, pops, rewards, knowledge, result, diagnostics, arrays):
-    """Return (zip bytes, manifest dict). File digests cover the bytes stored in the zip."""
+def build_zip(metadata, actions, towers, pops, rewards, knowledge, result, diagnostics, arrays, highlight=None):
+    """Return (zip bytes, manifest dict). File digests cover the bytes stored in the zip.
+
+    `highlight` is optional JPEG or PNG bytes. It is stored as highlight.jpg or highlight.png.
+    """
     files = {
         "metadata.json": _json_bytes(metadata),
         "actions.jsonl": ("".join(canonical(row) + "\n" for row in actions)).encode("utf-8"),
@@ -105,6 +108,12 @@ def build_zip(metadata, actions, towers, pops, rewards, knowledge, result, diagn
     }
     if not arrays.get("partial"):
         files["replay.npz"] = _npz_bytes(arrays)
+    if highlight:
+        raw = bytes(highlight)
+        if raw[:2] == b"\xff\xd8":
+            files["highlight.jpg"] = raw
+        elif raw[:8] == b"\x89PNG\r\n\x1a\n":
+            files["highlight.png"] = raw
     # The manifest lists every other file. Its own bytes are covered by the zip hash on upload,
     # because a file cannot contain a digest of itself.
     manifest = {

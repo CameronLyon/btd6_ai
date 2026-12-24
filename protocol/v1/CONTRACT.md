@@ -98,6 +98,7 @@ Schema `btd6ai.gamezip.v1`. Members, each canonical JSON plus a newline except t
 - `metadata.json` — schema, ids, map, fingerprint, mode, hero, model id and sha, start and end, exploration and its changes, client and protocol versions, `monkey_knowledge: false`. Identity is the one captured at game start.
 - `replay.npz` — numeric arrays `s, a, r, s2, m2, d, g, n, i` for this game only, in order, after the terminal flush. N-step returns are already applied once inside the agent. Omitted when the ring buffer could not hold the whole game; `replay_partial` is then true.
 - `actions.jsonl`, `towers.json`, `pops.jsonl`, `rewards.json`, `knowledge_delta.json`, `result.json`, `diagnostics.json`.
+- Optional `highlight.jpg` or `highlight.png`: one field photo from a finished victory or defeat, taken before Review Map. Omitted on abort, crash, tracking loss, timeout, and historical imports. A present photo must be a real JPEG or PNG, 32 to 7680 pixels on each side, and at most 8 MiB. The trainer does not decide whether it becomes the highlighted frame.
 
 `knowledge_delta.json` uses `semantics: replace_changed_keys`. Dict keys send `set` and `removed`. Lists that grew by a matching prefix send `append` of the new tail only. The server must replace those keys. It must not add a cumulative count twice.
 

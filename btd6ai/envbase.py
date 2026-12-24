@@ -41,6 +41,8 @@ class BaseEnv:
         self.rounds_done = 0
         self.stats = {}
         self._end_pops_read = False
+        self._highlight_taken = False
+        self._last_won = False
 
     # ---- hooks -------------------------------------------------------------------------
     def _reset_game(self):
@@ -82,6 +84,9 @@ class BaseEnv:
         self.lost_to = []
         self.death_round = None
         self._end_pops_read = False
+        self._highlight_taken = False
+        self._field_frame = None
+        self._field_live = False
         self._curiosity_left = float(self.rw.get("curiosity_cap", 0.0))
         self.lives_at_start = int(self.lives)
         self.lives_obs = int(self.lives)
@@ -159,6 +164,26 @@ class BaseEnv:
         """Try to place the hero at slot. Return (ok, money_after)."""
         return False, self.money
 
+    def _adopt_panel_tiers(self, tw):
+        """Replace this tower's remembered levels with the ones just read off its panel."""
+        observed = getattr(self, "panel_tiers", None)
+        if not observed or tw is None:
+            return
+        try:
+            tiers = [int(v) for v in observed]
+        except (TypeError, ValueError):
+            return
+        if len(tiers) != 3 or any(v < 0 or v > 5 for v in tiers):
+            return
+        before = list(tw.tiers)
+        tw.tiers[:] = tiers
+        if any(tiers[i] >= 5 > before[i] for i in range(3)):
+            tw.t5_round = self.model.round_now
+        if before != tiers:
+            logging.getLogger("env").info(
+                "owned levels for %s@slot %s taken from the panel: %s -> %s",
+                self.model.name(tw.t), tw.slot, before, tiers)
+
     def _set_pursuit(self, tw):
         """Press Tab until a just-finished Heli is on Pursuit. The real game does this; the simulator has no targeting."""
         return
@@ -180,6 +205,7 @@ class BaseEnv:
                 self.money = after
                 before = getattr(self, "bank_before", before)
                 if not ok:
+                    self._adopt_panel_tiers(tw)
                     log.warning("%s@slot %s: the bundled upgrade on path %d did not go through - it stays first in line",
                                 self.model.name(tw.t), tw.slot, p + 1)
                     done = False
@@ -189,6 +215,7 @@ class BaseEnv:
                 if panel:
                     cost = panel
                 self.model.apply_upgrade_ok(tw, p, cost)
+                self._adopt_panel_tiers(tw)
                 self.stats["upg_ok"] += 1
                 log.info("bundled upgrade %s@slot %s path %d -> tier %d", self.model.name(tw.t), tw.slot, p + 1, tw.tiers[p])
             if not done:
@@ -275,6 +302,9 @@ class BaseEnv:
     def _final_pops(self):
         """Read the pop counters once, after the game has ended. Earlier observations stay as they were."""
         pc = self.cfg.get("pops") or {}
+        capture = getattr(self, "_capture_highlight", None)
+        if capture is not None:
+            capture()
         if self._end_pops_read or not pc.get("enabled", True) or not self.model.towers:
             return
         self._end_pops_read = True
@@ -378,6 +408,7 @@ class BaseEnv:
             m.place_fails_phase = 0
             self.money = res["money"]
             if res["status"] == "defeat":
+                self._last_won = False
                 # Auto-start runs several rounds inside one play. Count the ones the round counter moved
                 # through, or a loss at round 12 is scored as if the game ended on round 6.
                 # The round it just sent is the one in the observation this reward is stored against, so a
@@ -408,6 +439,7 @@ class BaseEnv:
                 seen = res.get("lives_seen", self.lives)
                 reward = self._score_rounds(n_rounds, seen, won=(res["status"] == "victory"))
                 if res["status"] == "victory":
+                    self._last_won = True
                     m.round_now = self.rounds_done
                     self._final_pops()
                     done = True
@@ -492,6 +524,7 @@ class BaseEnv:
                 before = getattr(self, "bank_before", before)
                 if getattr(self, "cash_short", False) and not ok:
                     # The bank cannot cover the price we already know. The panel was not opened.
+                    self._adopt_panel_tiers(tw)
                     m.actions_since_start += 1
                     info["event"] = "upg_skip"
                 elif ok:
@@ -501,12 +534,14 @@ class BaseEnv:
                         cost = panel
                     tw.sel_fails = 0
                     m.apply_upgrade_ok(tw, p, cost)
+                    self._adopt_panel_tiers(tw)
                     tw.upg_steps.append(self.step_no)
                     if tw.tiers[p] == 5:
                         tw.t5_step = self.step_no               # the end-of-game tier-5 reward is booked on this step
                     self.stats["upg_ok"] += 1
                     info["event"] = "upg_ok"
                 elif getattr(self, "blameless_fail", False):
+                    self._adopt_panel_tiers(tw)
                     if getattr(self, "wrong_panel", False):
                         m.note_wrong_panel(tw)      # another tower's panel opened: leave this slot alone for a few rounds
                     elif getattr(self, "select_failed", False):
@@ -517,6 +552,7 @@ class BaseEnv:
                     self.stats["upg_fail"] += 1
                     info["event"] = "upg_miss"
                 else:
+                    self._adopt_panel_tiers(tw)
                     m.apply_upgrade_fail(tw, p, before)
                     self.stats["upg_fail"] += 1
                     info["event"] = "upg_fail"

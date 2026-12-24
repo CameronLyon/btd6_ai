@@ -342,6 +342,13 @@ def switch(config_path, runs, slug, mode_id, stop_check=None, on_status=None):
     message = "%s. %s%s" % (label, brain, spots)
     status(message, phase="done", run=run, label=label, map_name=m["name"],
            mode_name="%s · %s" % (mode["diff"].title(), mode["name"]))
+    try:
+        flag = os.path.join(runs, "_ui", "map_switched")
+        os.makedirs(os.path.dirname(flag), exist_ok=True)
+        with open(flag, "w", encoding="utf-8") as fh:
+            fh.write(slug + "\n")
+    except OSError:
+        pass
     return {"ok": True, "message": message, "run": run, "label": label, "created": not has_brain}
 
 

@@ -536,6 +536,14 @@ class Panel(tk.Tk):
         self.hero_note = tk.Label(card, text="", bg=PANEL, fg=MUTED, font=("Segoe UI", 10), wraplength=420, justify="left")
         self.hero_note.pack(anchor="w", pady=(0, 10))
 
+        tk.Label(card, text="Fast forward mod", bg=PANEL, fg=TEXT, font=("Segoe UI", 12, "bold")).pack(anchor="w")
+        self.ff_mod_on = tk.BooleanVar(value=self._launch_ff_mod())
+        tk.Checkbutton(card, text="Fast forward mod", variable=self.ff_mod_on, command=self._save_launch_mode,
+                       bg=PANEL, fg=TEXT, selectcolor="#2c3548", activebackground=PANEL, activeforeground=TEXT,
+                       font=("Segoe UI", 9)).pack(anchor="w")
+        tk.Label(card, text="Presses F1 at the beginning of every game so the fast-forward mod is on. F1 is a toggle, so it is sent when the trainer starts, after a map switch, and after a win.",
+                 bg=PANEL, fg=MUTED, font=("Segoe UI", 10), wraplength=420, justify="left").pack(anchor="w", pady=(0, 10))
+
         buttons = tk.Frame(card, bg=PANEL)
         buttons.pack(anchor="w")
         self.start_btn = self._button(buttons, "Start training", self._start)
@@ -800,22 +808,31 @@ class Panel(tk.Tk):
 
         threading.Thread(target=work, daemon=True).start()
 
-    def _launch_distributed(self):
+    def _launch_mode(self):
         path = os.path.join(self.runs, "_ui", "launch_mode.json")
         try:
             with open(path, encoding="utf-8") as fh:
                 data = json.load(fh)
-            return bool(data.get("distributed"))
+            return data if isinstance(data, dict) else {}
         except (OSError, ValueError):
-            return False
+            return {}
+
+    def _launch_distributed(self):
+        return bool(self._launch_mode().get("distributed"))
+
+    def _launch_ff_mod(self):
+        return bool(self._launch_mode().get("fast_forward_mod"))
 
     def _save_launch_mode(self):
         folder = os.path.join(self.runs, "_ui")
         os.makedirs(folder, exist_ok=True)
         path = os.path.join(folder, "launch_mode.json")
+        data = self._launch_mode()
+        data["distributed"] = bool(self.dist_on.get()) if hasattr(self, "dist_on") else bool(data.get("distributed"))
+        data["fast_forward_mod"] = bool(self.ff_mod_on.get()) if hasattr(self, "ff_mod_on") else bool(data.get("fast_forward_mod"))
         tmp = path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump({"distributed": bool(self.dist_on.get())}, fh)
+            json.dump(data, fh)
         os.replace(tmp, path)
         self._sync_map_mode()
         self._sync_idle_link()

@@ -5,6 +5,7 @@ import time
 
 IS_WINDOWS = sys.platform.startswith("win")
 LAST_WHY = ""     # why the last focus_window() call returned False
+GAME_TITLES = ("bloonstd6", "bloons td 6")
 
 
 def enable_dpi_awareness():
@@ -59,35 +60,135 @@ def cursor_pos():
         return None
 
 
+def window_role(title, class_name="", exe=""):
+    """'game' for the BTD6 play window, 'terminal' for the MelonLoader console, else None.
+
+    Mods add a second window from the same BloonsTD6.exe process. The game is the Unity
+    window titled BloonsTD6. The terminal title contains MelonLoader, or it is a console
+    window that belongs to the game process. One window means no mods; two means game + terminal.
+    """
+    t = str(title or "").strip().lower()
+    c = str(class_name or "").strip().lower()
+    e = str(exe or "").replace("/", "\\").rsplit("\\", 1)[-1].lower()
+    if "melonloader" in t:
+        return "terminal"
+    if t in GAME_TITLES and "console" not in c:
+        return "game"
+    if c == "consolewindowclass" and ("bloon" in t or e == "bloonstd6.exe"):
+        return "terminal"
+    if e == "bloonstd6.exe" and c == "unitywndclass":
+        return "game"
+    return None
+
+
+def _window_exe(pid):
+    if not IS_WINDOWS or not pid:
+        return ""
+    try:
+        import ctypes
+        from ctypes import wintypes
+        k = ctypes.windll.kernel32
+        h = k.OpenProcess(0x1000, False, int(pid))
+        if not h:
+            return ""
+        try:
+            size = wintypes.DWORD(520)
+            pbuf = ctypes.create_unicode_buffer(520)
+            if k.QueryFullProcessImageNameW(h, 0, pbuf, ctypes.byref(size)):
+                return pbuf.value
+        finally:
+            k.CloseHandle(h)
+    except Exception:
+        return ""
+    return ""
+
+
+def btd6_windows():
+    """Visible BTD6 windows: {'game': hwnd or None, 'terminal': hwnd or None, 'extra': [titles]}.
+
+    Never raises. Off Windows both handles are None.
+    """
+    empty = {"game": None, "terminal": None, "extra": []}
+    if not IS_WINDOWS:
+        return empty
+    try:
+        import ctypes
+        from ctypes import wintypes
+        u = ctypes.windll.user32
+        found = {"game": [], "terminal": [], "extra": []}
+        enum_proc = ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)
+
+        def cb(hwnd, _lp):
+            if not u.IsWindowVisible(hwnd):
+                return True
+            n = u.GetWindowTextLengthW(hwnd)
+            title = ""
+            if n:
+                buf = ctypes.create_unicode_buffer(n + 1)
+                u.GetWindowTextW(hwnd, buf, n + 1)
+                title = buf.value
+            cls = ctypes.create_unicode_buffer(256)
+            u.GetClassNameW(hwnd, cls, 256)
+            pid = wintypes.DWORD(0)
+            u.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            exe = _window_exe(pid.value)
+            role = window_role(title, cls.value, exe)
+            if role == "game":
+                found["game"].append(hwnd)
+            elif role == "terminal":
+                found["terminal"].append(hwnd)
+            elif "bloon" in title.lower() or "melon" in title.lower():
+                found["extra"].append(title)
+            return True
+
+        proc = enum_proc(cb)
+        u.EnumWindows(proc, 0)
+        game = found["game"][0] if found["game"] else None
+        if len(found["game"]) > 1:
+            game = max(found["game"], key=lambda h: _window_area(u, h))
+        terminal = found["terminal"][0] if found["terminal"] else None
+        extra = list(found["extra"])
+        if len(found["game"]) > 1:
+            extra.append("%d game windows" % len(found["game"]))
+        if len(found["terminal"]) > 1:
+            extra.append("%d mod terminals" % len(found["terminal"]))
+        return {"game": game, "terminal": terminal, "extra": extra}
+    except Exception:
+        return empty
+
+
+def _window_area(u, hwnd):
+    try:
+        from ctypes import wintypes
+        rc = wintypes.RECT()
+        u.GetWindowRect(hwnd, rc)
+        return max(0, int(rc.right - rc.left)) * max(0, int(rc.bottom - rc.top))
+    except Exception:
+        return 0
+
+
 def focus_window(titles=("bloonstd6", "bloons td 6")):
-    """Bring the BTD6 window to the front (and un-minimize it). Returns True when it is now the foreground window,
-    False when it could not be found / raised, None off Windows. Never raises."""
+    """Bring the BTD6 game window to the front (and un-minimize it). Returns True when it is now the foreground window,
+    False when it could not be found / raised, None off Windows. Never raises.
+
+    The MelonLoader terminal is ignored: keys and clicks must go to the Unity game window.
+    """
     global LAST_WHY
     if not IS_WINDOWS:
         return None
     try:
         import ctypes
-        from ctypes import wintypes
         u = ctypes.windll.user32
-        found, bloons = [], []
-        enum_proc = ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)
-
-        def cb(hwnd, _lp):
-            n = u.GetWindowTextLengthW(hwnd)
-            if n and u.IsWindowVisible(hwnd):
-                buf = ctypes.create_unicode_buffer(n + 1)
-                u.GetWindowTextW(hwnd, buf, n + 1)
-                if buf.value.strip().lower() in titles:     # exact title: not "Bloons TD 6 - Claude" and friends
-                    found.append(hwnd)
-                elif "bloon" in buf.value.lower():
-                    bloons.append(buf.value)
-            return True
-
-        u.EnumWindows(enum_proc(cb), 0)
-        if not found:
-            LAST_WHY = "no window titled %s; visible windows with 'bloon' in the title: %s" % (list(titles), bloons)
+        windows = btd6_windows()
+        hwnd = windows.get("game")
+        if not hwnd and titles:
+            # Fallback for a custom title list used by older callers / tests.
+            found = find_windows(lambda t: t.strip() in tuple(x.lower() for x in titles) and "melonloader" not in t)
+            hwnd = found[0] if found else None
+        if not hwnd:
+            LAST_WHY = "no BTD6 game window; mod terminal %s; other bloon windows: %s" % (
+                "found" if windows.get("terminal") else "not found", windows.get("extra") or [])
             return False
-        hwnd = found[0]
         if u.IsIconic(hwnd):
             u.ShowWindow(hwnd, 9)                           # SW_RESTORE
         if u.GetForegroundWindow() == hwnd:
@@ -130,16 +231,20 @@ def _raise_window(u, hwnd, last_resort=False):
 
 
 def foreground_state(titles=("bloonstd6", "bloons td 6")):
-    """True when the BTD6 window is the foreground window, False when something else is, None when it cannot be told (not
-    Windows, no BTD6 window found, any error). Never raises."""
+    """True when the BTD6 game window is the foreground window, False when something else is, None when it cannot be told (not
+    Windows, no BTD6 game window found, any error). The MelonLoader terminal counts as something else. Never raises."""
     if not IS_WINDOWS:
         return None
     try:
         import ctypes
-        game = find_windows(lambda t: t.strip() in titles)
+        windows = btd6_windows()
+        game = windows.get("game")
         if not game:
-            return None
-        return bool(ctypes.windll.user32.GetForegroundWindow() in game)
+            found = find_windows(lambda t: t.strip() in titles and "melonloader" not in t)
+            if not found:
+                return None
+            game = found[0]
+        return bool(ctypes.windll.user32.GetForegroundWindow() == game)
     except Exception:
         return None
 
@@ -258,7 +363,8 @@ def monitors(titles=("bloonstd6", "bloons td 6")):
         import ctypes
         from ctypes import wintypes
         u = ctypes.windll.user32
-        game = find_windows(lambda t: t.strip() in titles)
+        windows = btd6_windows()
+        game = [windows["game"]] if windows.get("game") else find_windows(lambda t: t.strip() in titles and "melonloader" not in t)
         game_mon = None
         if game:
             u.MonitorFromWindow.restype = ctypes.c_void_p

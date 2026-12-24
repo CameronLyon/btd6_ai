@@ -1003,6 +1003,17 @@ class FakeGame:
     def read_lives(self, default=None):
         return self.lives
 
+    def read_round_range(self):
+        first = int((self.cfg.get("game") or {}).get("first_round") or 1)
+        last = int((self.cfg.get("game") or {}).get("last_round") or (self.cfg.get("game") or {}).get("max_round") or 40)
+        return first, last
+
+    def peek_hud(self):
+        return {"money": self.money, "lives": self.lives, "round": max(1, int(self.round) or 1)}
+
+    def review_continue_at(self, frame=None):
+        return None
+
     def ensure_fast_forward(self):
         pass
 
@@ -1288,6 +1299,9 @@ def defeat_review_map_pops():
             assert self.view == "review", "pop counters can only be read inside Review Map"
             self.reads += 1
             return 50 * self.reads
+
+        def review_continue_at(self, frame=None):
+            return None
 
     real_env.Game = ReviewGame
     cfg = make_cfg(8)
@@ -5744,6 +5758,12 @@ def the_bank_is_reread_before_a_buy_and_a_high_misread_is_not_spent():
     assert env.sync_bank() == 981 and env.game.n == 2                    # one high look is not enough to raise the bank
     env = env_at(200, [205])
     assert env.sync_bank() == 205 and env.game.n == 1                    # a small change is one look
+    env = env_at(186, [1867, 1867])
+    env.game.read_money = lambda ceiling=None: 186
+    assert env.sync_bank() == 186                                        # banana digit, full read confirms $186
+    env = env_at(629, [6291, 6291])
+    env.game.read_money = lambda ceiling=None: 629
+    assert env.sync_bank() == 629
 
     # a tower the bank cannot pay for is not clicked, and not hunted across the map
     env = env_at(1466, [8, 8])
@@ -6087,6 +6107,10 @@ def the_score_is_rounds_lives_and_the_result_and_duds_are_constraints():
 
     assert interpret_targeting(["FIRST"]) == "First"
     assert interpret_targeting(["noise", "GIRST"]) == "First"
+    assert interpret_targeting(["c0se"]) == "Close"
+    assert interpret_targeting(["FRST"]) == "First"
+    assert interpret_targeting(["FURST"]) == "First"
+    assert interpret_targeting(["AST"]) == "Last"
     assert interpret_targeting(["nothing here"]) is None
 
     cfg = make_cfg()
@@ -6301,6 +6325,157 @@ def stale_effectiveness_knowledge_is_ignored():
     saved = json.load(open(path, encoding="utf-8"))
     assert "slot_eff" not in saved and "placement_bans" not in saved
     assert saved["place_cost"]["dart_monkey"] == 215
+
+
+@test
+def owned_upgrade_levels_are_read_off_the_panel_pips():
+    import cv2
+    from btd6ai.game_io import tiers_from_frame
+    cfg = {"pops": {"left_cx": 226, "right_cx": 1443, "bar_y": 56, "bar_h": 44},
+           "upgrade_prices": {"rows": [537, 687, 836]}}
+    base = os.path.join(os.path.dirname(os.path.abspath(__file__)), "btd6ai", "testdata")
+    locked = cv2.imread(os.path.join(base, "price_locked_left.jpg"))
+    red = cv2.imread(os.path.join(base, "price_red_left.jpg"))
+    merge_l = cv2.imread(os.path.join(base, "merge_left.jpg"))
+    merge_r = cv2.imread(os.path.join(base, "merge_right.jpg"))
+    assert tiers_from_frame(locked, cfg, "left") == [0, 0, 0]
+    assert tiers_from_frame(red, cfg, "left") == [0, 1, 1]
+    assert tiers_from_frame(merge_l, cfg, "left") == [0, 1, 0]
+    assert tiers_from_frame(merge_r, cfg, "right") == [0, 1, 0]
+
+
+@test
+def an_upgrade_attempt_trusts_the_panel_levels_over_the_money_counter():
+    from btd6ai.real_env import RealEnv
+    cfg = make_cfg()
+    cfg["keys"] = {"start": "space", "upgrade": [",", ".", "/"]}
+    cfg["upgrade_prices"] = {"enabled": True}
+    m = BuildModel(cfg, Knowledge(None), np.random.default_rng(0))
+    m.apply_place_ok(0, 0, m.place_cost_seed(0))
+    tw = m.towers[0]
+
+    class G:
+        def __init__(self):
+            self.pressed, self.tiers = [], [0, 0, 0]
+        def clear_placement(self): pass
+        def ensure_closed(self): pass
+        def click(self, *a): pass
+        def wait_panel(self, t): return "left"
+        def sleep(self, s): pass
+        def read_upgrade_prices(self, want=None, tries=3): return {0: 150}
+        def read_upgrade_tiers(self, tries=3): return list(self.tiers)
+        def key(self, k):
+            self.pressed.append(k)
+            self.tiers[0] = 1
+        def deselect(self): return True
+
+    env = RealEnv.__new__(RealEnv)
+    env.cfg, env.model, env.k, env.money, env.tm = cfg, m, m.k, 1000, {"after_click": 0}
+    env.stats = {}
+    env.game = G()
+    env._money_after = lambda before: before          # income hid the purchase
+    env._select_tower = lambda slot: "left"
+    ok, after = env._upgrade(tw, 0)
+    assert ok and env.panel_tiers == [1, 0, 0], (ok, env.panel_tiers)
+    env._adopt_panel_tiers(tw)
+    assert tw.tiers == [1, 0, 0]
+    env.game.tiers = [1, 0, 0]
+    env.game.key = lambda k: env.game.pressed.append(k)   # refused: pips stay put
+    env._money_after = lambda before: before - 150        # a money drop that was not this upgrade
+    ok, after = env._upgrade(tw, 0)
+    assert not ok and env.panel_tiers == [1, 0, 0]
+
+
+@test
+def btd6_windows_tell_the_game_apart_from_the_melonloader_terminal():
+    from btd6ai.winutil import window_role
+    assert window_role("BloonsTD6", "UnityWndClass", r"C:\BloonsTD6\BloonsTD6.exe") == "game"
+    assert window_role("Bloons TD 6", "UnityWndClass", "BloonsTD6.exe") == "game"
+    assert window_role("MelonLoader v0.7.5 Open-Beta - BloonsTD6 UNKNOWN",
+                       "ConsoleWindowClass", "BloonsTD6.exe") == "terminal"
+    assert window_role("BTD6 trainer", "TkTopLevel", "python.exe") is None
+
+
+@test
+def the_fast_forward_mod_presses_f1_only_on_boot_switch_or_win():
+    from btd6ai.real_env import RealEnv
+    pressed = []
+
+    class G:
+        def bring_to_front(self): pass
+        def key(self, k): pressed.append(k)
+        def sleep(self, s): pass
+
+    env = RealEnv.__new__(RealEnv)
+    env.cfg = {"game": {"fast_forward_mod": True}}
+    env.game = G()
+    env._ff_mod_boot = True
+    env._last_won = False
+    env._maybe_fast_forward_mod()
+    assert pressed == ["f1"]
+    env._maybe_fast_forward_mod()                     # a loss restart leaves the mod on
+    assert pressed == ["f1"]
+    env._last_won = True
+    env._maybe_fast_forward_mod()
+    assert pressed == ["f1", "f1"]
+    env.cfg["game"]["map_switched"] = True
+    env._maybe_fast_forward_mod()
+    assert pressed == ["f1", "f1", "f1"]
+    env.cfg["game"]["fast_forward_mod"] = False
+    env._ff_mod_boot = True
+    env._maybe_fast_forward_mod()
+    assert pressed == ["f1", "f1", "f1"]
+
+
+@test
+def the_highlight_photo_is_the_field_not_the_defeat_card():
+    import tempfile
+    from btd6ai.dist.highlight import highlight_path, load_highlight
+    from btd6ai.real_env import RealEnv
+
+    field = np.full((80, 120, 3), 40, np.uint8)
+    field[10:30, 10:40] = (0, 180, 255)          # a balloon-coloured patch on the field
+    card = np.full((80, 120, 3), 200, np.uint8)  # the Defeat card
+
+    class G:
+        def __init__(self):
+            self.screen = "defeat"
+            self.shown = card
+        def frame(self):
+            return self.shown
+        def state(self, frame=None):
+            return self.screen
+        def _panel_side(self, frame):
+            return None
+
+    runs = tempfile.mkdtemp()
+    env = RealEnv.__new__(RealEnv)
+    env.game = G()
+    env._highlight = {"runs": runs, "game_id": "fieldgame"}
+    env._highlight_taken = False
+    env._field_frame = None
+    env._keep_field_frame(field)
+    env._capture_highlight()
+    saved = load_highlight(runs, "fieldgame")
+    assert saved, "field frame was not saved"
+    import cv2
+    img = cv2.imdecode(np.frombuffer(saved, np.uint8), cv2.IMREAD_COLOR)
+    assert img is not None and img.shape[0] == 80
+    assert int(img[20, 20, 2]) > 150, img[20, 20]          # kept the field, not the grey card
+    assert os.path.isfile(highlight_path(runs, "fieldgame"))
+
+    env2 = RealEnv.__new__(RealEnv)
+    env2.game = G()
+    env2._highlight = {"runs": runs, "game_id": "nocard"}
+    env2._highlight_taken = False
+    env2._field_frame = None
+    env2._capture_highlight()
+    assert load_highlight(runs, "nocard") is None          # Defeat card alone is not saved
+    assert not env2._highlight_taken
+    env2.game.screen = "other"
+    env2.game.shown = field
+    env2._capture_highlight()                              # Review Map shows the field
+    assert load_highlight(runs, "nocard")
 
 
 if __name__ == "__main__":

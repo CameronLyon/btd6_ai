@@ -116,6 +116,38 @@ def trim_to_text(img, gap=14, pad=5):
     return img[:, max(0, cols[0] - pad): min(img.shape[1], end + pad + 1)]
 
 
+def trim_money(img, gap=14, pad=5):
+    """Crop the cash strip to the digits and leave the banana icon beside them.
+
+    The banana sits inside the money box. One OCR look reads its highlight as an extra digit
+    ('$331' -> '3317', '$186' -> '1867'). The digits are grey; the banana is coloured, so the
+    crop stops before the first coloured column after the number.
+    """
+    if img is None or getattr(img, "ndim", 0) != 3 or img.shape[1] < 8:
+        return img
+    chroma = img.max(axis=2).astype(np.int16) - img.min(axis=2).astype(np.int16)
+    coloured = chroma >= 28
+    white = img.min(axis=2) >= 215
+    dark = img.max(axis=2) <= 70
+    cols = np.where((white.sum(axis=0) >= 2) & (dark.sum(axis=0) >= 2))[0]
+    if cols.size == 0:
+        return trim_to_text(img, gap=gap, pad=pad)
+    end = int(cols[0])
+    start = int(cols[0])
+    for c in cols[1:]:
+        c = int(c)
+        if c - end > gap:
+            break
+        # A coloured column after the digits is the banana, not another digit.
+        if c > start + 8 and float(coloured[:, c].mean()) >= 0.25 and float(chroma[:, c].mean()) >= 12:
+            break
+        end = c
+    right = end + 1
+    while right < img.shape[1] and right <= end + pad and float(coloured[:, right].mean()) < 0.25:
+        right += 1
+    return img[:, max(0, start - pad): right]
+
+
 def parse_int(text):
     """'$1,250' -> 1250, 'S0O' -> 500 (common OCR confusions fixed); None if there are no digits."""
     digits = re.sub(r"[^0-9]", "", (text or "").translate(_CONF))
@@ -166,18 +198,28 @@ def price_digits_images(crop):
     panel sides."""
     if crop is None or crop.ndim != 3 or crop.shape[0] < 36:
         return []
+    # The 1080p limits below were measured on a 40 px strip. This screen's strip is taller, and the
+    # '$' on a 2880x1800 panel is about 31 px, so a fixed 16 px cap rejected every live price.
+    scale = crop.shape[0] / 40.0
+    mid = crop.shape[0] // 2
+    min_w, max_w = max(3, int(round(4 * scale))), max(40, int(round(40 * scale)))
+    min_h = max(8, int(round(10 * scale)))
+    min_digit_h = max(12, int(round(16 * scale)))
     b, g, r = (crop[..., i].astype(np.int16) for i in range(3))
     mask = ((crop.min(axis=2) >= 215) | ((r >= 170) & (g <= 90) & (b <= 90))).astype(np.uint8)
     n, lab, st, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
     keep = []
     for i in range(1, n):
         x, y, w, h, a = (int(v) for v in st[i])
-        if a >= 6 and 4 <= w <= 40 and h >= 10 and y <= 20 <= y + h:        # the glyph crosses the strip's middle row
+        if a >= 6 and min_w <= w <= max_w and h >= min_h and y <= mid <= y + h:   # the glyph crosses the strip's middle
             keep.append((x, y, w, h, i))
     keep.sort()
     if len(keep) < 3:                                   # the '$' and at least two digits
         return []
-    if keep[0][3] > 16 or any(k[3] < 16 for k in keep[1:]):
+    # On the tall panel the '$' is nearly as tall as the digits, so it is dropped by position, not by being short.
+    if keep[0][3] > max(k[3] for k in keep[1:]) + max(2, int(round(4 * scale))):
+        return []
+    if any(k[3] < min_digit_h for k in keep[1:]):
         return []                                       # not '$' followed by digit-sized glyphs
     digits = keep[1:]
     only = np.zeros_like(mask)
@@ -919,11 +961,118 @@ def interpret_targeting(texts):
     """Pick a targeting word out of OCR lines. None when none of the known words is there."""
     blob = " ".join(str(t or "") for t in texts).upper()
     blob = blob.replace("GIRST", "FIRST").replace("FlRST", "FIRST").replace("1AST", "LAST")
+    # LAST often loses its L on the sniper panel: the crop reads 'AST'.
+    if "LAST" not in blob:
+        blob = blob.replace("AST", "LAST")
+    blob = blob.replace("FURST", "FIRST").replace("GARST", "FIRST")
+    # CLOSE is the word this OCR misses most often: the O comes back as 0, and the C as G or O.
+    for bad, good in (("C0SE", "CLOSE"), ("CL0SE", "CLOSE"), ("CLO5E", "CLOSE"), ("GLOSE", "CLOSE"),
+                      ("CLO5F", "CLOSE"), ("C1OSE", "CLOSE")):
+        blob = blob.replace(bad, good)
+    # A tight crop still drops the I: 'FRST', 'GRST'. Only then, so FIRST already in the blob is left alone.
+    if "FIRST" not in blob:
+        blob = blob.replace("FRST", "FIRST").replace("GRST", "FIRST").replace("ERST", "FIRST")
     found = [word for word in Game._TARGET_WORDS if word in blob]
     if not found:
         return None
     found.sort(key=len, reverse=True)
     return found[0].title()
+
+
+def _pip_kind(patch):
+    """'G' for an owned green pip, 'B' for an empty brown pip, else None."""
+    if patch is None or patch.size == 0 or patch.ndim != 3:
+        return None
+    b = patch[..., 0].astype(np.int16)
+    g = patch[..., 1].astype(np.int16)
+    r = patch[..., 2].astype(np.int16)
+    green = float(((g >= 180) & (b <= 50) & (g > r + 15)).mean())
+    brown = float(((r >= 90) & (r <= 150) & (g >= 50) & (g <= 100) & (b <= 70) & (r > g + 15)).mean())
+    if green >= 0.22:
+        return "G"
+    if brown >= 0.22:
+        return "B"
+    return None
+
+
+def tiers_from_frame(frame, cfg, side=None):
+    """Owned upgrade tiers from one panel frame: [path0, path1, path2], each 0-5, or None.
+
+    The five pips sit in a column on the left of the upgrade panel and fill from the bottom.
+    Geometry is measured on a 1920x1080 panel and scaled with the live frame.
+    """
+    if frame is None or getattr(frame, "ndim", 0) != 3:
+        return None
+    h, w = frame.shape[:2]
+    pc = (cfg or {}).get("pops") or {}
+    uc = (cfg or {}).get("upgrade_prices") or {}
+    rows = list(uc.get("rows") or [537, 687, 836])
+    if len(rows) < 3:
+        return None
+    if side not in ("left", "right"):
+        side = None
+        y0b = int(pc.get("bar_y", 56))
+        y1b = y0b + int(pc.get("bar_h", 44))
+        best, chosen = 0.0, None
+        tan = np.array((94, 153, 192), dtype=int)
+        for name in ("left", "right"):
+            cx = int(pc.get(name + "_cx", 0) or 0)
+            if cx <= 0:
+                continue
+            half = max(8, int(round(140 * w / 1920.0)))
+            patch = frame[max(0, y0b): min(h, y1b), max(0, cx - half): min(w, cx + half)]
+            if patch.size == 0:
+                continue
+            b, g, r = patch[..., 0].astype(int), patch[..., 1].astype(int), patch[..., 2].astype(int)
+            purple = float(((b - g > 35) & (r - g > 20)).mean())
+            tan_frac = float((np.abs(patch.astype(int) - tan).max(axis=2) <= 18).mean())
+            frac = max(purple, 0.6 * tan_frac)
+            if frac > best:
+                best, chosen = frac, name
+        if chosen is None or best < 0.15:
+            return None
+        side = chosen
+    cx = int(pc.get(side + "_cx", 0) or 0)
+    if cx <= 0:
+        return None
+    sx, sy = w / 1920.0, h / 1080.0
+    guess = int(round(cx - 166 * sx))
+    half = max(3, int(round(6 * (sx + sy) / 2.0)))
+    spacing = 24.5 * sy
+    bottom_off = 3.0 * sy
+    span = max(4, int(round(14 * sx)))
+
+    def read_at(px):
+        tiers, known = [], 0
+        for py in rows[:3]:
+            kinds = []
+            bottom = float(py) + bottom_off
+            for i in range(5):
+                cy = int(round(bottom - i * spacing))
+                patch = frame[max(0, cy - half): min(h, cy + half + 1),
+                              max(0, px - half): min(w, px + half + 1)]
+                kinds.append(_pip_kind(patch))
+            if any(k is None for k in kinds):
+                return None, 0
+            known += 5
+            # Pips fill from the bottom. A green pip above a brown one is a misread.
+            tier = 0
+            for k in kinds:
+                if k == "G":
+                    tier += 1
+                else:
+                    break
+            if any(k == "G" for k in kinds[tier:]):
+                return None, 0
+            tiers.append(tier)
+        return tiers, known
+
+    best, best_score = None, -1
+    for px in range(max(half, guess - span), min(w - half, guess + span) + 1):
+        got, score = read_at(px)
+        if got is not None and score > best_score:
+            best, best_score = got, score
+    return best
 
 
 def targeting_from_frame(frame, cfg, ocr):
@@ -958,16 +1107,29 @@ def targeting_from_frame(frame, cfg, ocr):
         return None
     cx = int(pc[side + "_cx"])
     spec = pc.get("targeting") or {}
-    y0 = int(H * float(spec.get("y0_frac", 0.33)))
-    y1 = int(H * float(spec.get("y1_frac", 0.40)))
     half = int(spec.get("half_w", max(110, int(W * 0.05))))
-    crop = frame[max(0, y0): min(H, y1), max(0, cx - half): min(W, cx + half)]
-    if crop.size == 0:
-        return None
+    # The word sits just under the portrait. A tall crop also takes in the portrait feet and the first
+    # upgrade button: CLOSE then reads as 'c0se', and a Sniper's FIRST reads as 'h?' or 'ARST'.
+    # The tight band is the word itself. The taller bands stay as a fallback for a panel that sits a little high.
+    bands = (
+        (0.344, 0.378),
+        (float(spec.get("y0_frac", 0.33)), float(spec.get("y1_frac", 0.40))),
+        (0.328, 0.368),
+        (0.334, 0.372),
+        (0.340, 0.390),
+    )
     texts = []
-    for variant in ocr.variants(crop):
-        texts.append(ocr.text(variant))
-    return interpret_targeting(texts)
+    for y0f, y1f in bands:
+        y0, y1 = int(H * y0f), int(H * y1f)
+        crop = frame[max(0, y0): min(H, y1), max(0, cx - half): min(W, cx + half)]
+        if crop.size == 0:
+            continue
+        for variant in ocr.variants(crop):
+            texts.append(ocr.text(variant))
+        got = interpret_targeting(texts)
+        if got:
+            return got
+    return None
 
 
 class Game:
@@ -1239,7 +1401,9 @@ class Game:
                 rect = [base_rect[0] - ext, base_rect[1], base_rect[2] + ext, base_rect[3]]
             for _ in range(n_tries):
                 img = self.screen.grab(rect)
-                if trim and region_name in ("money", "lives"):
+                if trim and region_name == "money":
+                    img = trim_money(img)
+                elif trim and region_name == "lives":
                     img = trim_to_text(img)
                 for vi, v in enumerate(self.ocr.variants(img)):
                     txt = self.ocr.text(v)
@@ -1337,7 +1501,24 @@ class Game:
         runs.append((start, prev))
         lo, hi = max(runs, key=lambda ab: per_col[ab[0]: ab[1] + 1].sum())     # the biggest red blob = the icon
         out = crop.copy()
-        out[:, max(0, lo - 6): min(crop.shape[1], hi + 16)] = 0      # burst reaches ~14px past the red, digits start ~19
+        # The burst reaches past the red fist. A fixed 16 px ate the first digit on this screen: '72' became ':72'
+        # and the counter never settled. Stop before a tall digit if one starts inside that margin.
+        reach = 16
+        white = crop.min(axis=2) >= 200
+        run = 0
+        digit_at = None
+        for c in range(hi + 1, crop.shape[1]):
+            if int(white[:, c].sum()) >= 18:
+                run += 1
+                if run >= 4:
+                    digit_at = c - 3
+                    break
+            else:
+                run = 0
+        end = hi + reach
+        if digit_at is not None:
+            end = min(end, max(hi + 8, digit_at - 2))
+        out[:, max(0, lo - 6): min(crop.shape[1], end)] = 0
         return out
 
     def _pop_dx(self, tower):
@@ -1376,17 +1557,36 @@ class Game:
                     frame = self.frame()
                 crop = frame[pc["y"]: pc["y"] + pc["h"], max(0, cx - pc["half_w"]): cx + pc["half_w"]]
                 masked = self._blank_pop_icon(crop)
-                img = trim_to_text(masked) if trim else masked
+                # trim_to_text stops at the first white run. After the icon is blanked that run is often a leftover
+                # speck, and the real digits sit past the gap: Silas's '101' trimmed to an 11 px sliver and read as ''.
+                # The digit crop skips that speck. The raw strip is kept as well, because one binarisation of '101'
+                # comes back as '0' while the other reads the number.
+                pictures = []
+                if trim:
+                    trimmed = trim_to_text(masked)
+                    if trimmed is not None and trimmed.shape[1] >= 24:
+                        pictures.append(trimmed)
+                    digits = pop_digit_crop(masked)
+                    if digits is not None:
+                        pictures.append(digits)
+                else:
+                    pictures.append(masked)
+                    pictures.append(crop)
                 if debug_dir:
                     tag = ("trim" if trim else "full") + str(i)
                     save_debug_image("pops_%s_crop.png" % tag, crop, keep_prefix="pops_", keep=4)
-                    save_debug_image("pops_%s_in.png" % tag, img, keep_prefix="pops_", keep=4)
-                for v in self.ocr.variants(img):
-                    txt = self.ocr.text(v)
-                    if debug_dir:
-                        log.info("pops OCR (%s%d): %r", "trim" if trim else "full", i, txt)
-                    for val, wt in money_votes(txt):
-                        seen[val] += wt
+                    save_debug_image("pops_%s_in.png" % tag, pictures[0] if pictures else masked, keep_prefix="pops_", keep=4)
+                for img in pictures:
+                    for v in self.ocr.variants(img):
+                        txt = self.ocr.text(v)
+                        if debug_dir:
+                            log.info("pops OCR (%s%d): %r", "trim" if trim else "full", i, txt)
+                        for val, wt in money_votes(txt):
+                            seen[val] += wt
+                        # '$101' and ':101' are the same count. money_votes already keeps the digits.
+                        n = parse_int(txt)
+                        if n is not None and not any(val == n for val, _wt in money_votes(txt)):
+                            seen[n] += 1
                 top = seen.most_common(2)
                 if top and top[0][1] >= 2 and (len(top) == 1 or top[0][1] > top[1][1]):
                     return top[0][0]
@@ -1437,6 +1637,26 @@ class Game:
             self.sleep(0.12)
         return {i: seen[i].most_common(1)[0][0] for i in range(len(rows)) if settled(i)}
 
+    def read_upgrade_tiers(self, tries=3):
+        """Owned tiers [path0, path1, path2] from the five pips on the open tower panel, or None.
+
+        Each path fills from the bottom: a green pip is owned, a brown pip is not. Two looks must agree."""
+        seen = []
+        for n in range(tries):
+            frame = self.frame()
+            side = self._panel_side(frame)
+            got = tiers_from_frame(frame, self.cfg, side) if side else None
+            if got is not None:
+                seen.append(tuple(got))
+                if seen.count(tuple(got)) >= 2:
+                    return list(got)
+            if n + 1 < tries:
+                self.sleep(0.12)
+        if not seen:
+            return None
+        top = Counter(seen).most_common(1)[0]
+        return list(top[0]) if top[1] >= 2 or len(seen) == 1 else None
+
     def dump_money(self, tag, limit=40):
         """Debug aid: log the money strip for the first few actions. One picture is kept and overwritten."""
         n = getattr(self, "_dumped", 0)
@@ -1446,7 +1666,7 @@ class Game:
         self._dumped = n + 1
         rect = [rect[0], rect[1], min(rect[2] + _live_px(self.cfg, 120, "x"), self.screen.w - rect[0]), rect[3]]
         img = self.screen.grab(rect)
-        texts = [self.ocr.text(v) for v in self.ocr.variants(trim_to_text(img))]
+        texts = [self.ocr.text(v) for v in self.ocr.variants(trim_money(img))]
         if n == 0:
             save_debug_image("money_strip.png", img)
             save_debug_image("money_strip.png", img, keep_prefix="after_", keep=0)
@@ -1487,8 +1707,10 @@ class Game:
         return self._read_number("round", parse, tries=4)
 
     def peek_money(self):
-        """One quick look at the cash counter. None if it does not settle. Nothing is written to disk."""
-        return self._read_number("money", parse_int, tries=2, need=1, votes=money_votes)
+        """A quick look at the cash counter. None if two readings do not agree. Nothing is written to disk."""
+        # Two looks must agree. One look of '$186' beside the banana came back as 1867, and that single
+        # vote became the bank the next upgrade was judged against.
+        return self._read_number("money", parse_int, tries=3, need=2, votes=money_votes)
 
     def peek_hud(self):
         """One quick look at cash, lives and the round. A miss is None; nothing is written to disk."""
