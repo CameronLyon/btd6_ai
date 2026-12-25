@@ -942,6 +942,11 @@ def train_session(args, cfg, stop, deadline, stage, completed=()):
         while not stop.is_set():
             apply_panel_commands(feed, agent, env, cfg, args, run_dir, model_path, replay_path, log, stop,
                                  between_games=True)
+            try:
+                from btd6ai import troubleshoot
+                troubleshoot.collect(args.runs, env=env, session=session)
+            except Exception:
+                pass
             if stop.is_set():
                 stop_reason = "stopped from the control panel"
                 break
@@ -1096,6 +1101,11 @@ def train_session(args, cfg, stop, deadline, stage, completed=()):
                 outcome = res["status"] if res["status"] in ("victory", "defeat") else "timeout"
                 session.finish(env, agent, outcome, {"rounds_done": res["rounds_done"], "ret": res["ret"]})
                 log.info("Uploaded game evidence. Weights were not saved on this PC.")
+            try:
+                from btd6ai import troubleshoot
+                troubleshoot.collect(args.runs, env=env, session=session)
+            except Exception:
+                pass
             else:
                 agent.save(model_path, replay_path)
                 knowledge.save()

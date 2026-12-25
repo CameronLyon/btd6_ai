@@ -267,6 +267,21 @@ class BaseEnv:
                 continue                  # (cash is not pops: keep it out of the pop total)
             got += 1
             total += v
+        expected = 0
+        read = 0
+        unknown = 0
+        for tw in self.model.towers:
+            kind = self.model.counter_kind(tw)
+            if kind == "none":
+                continue
+            expected += 1
+            if tw.pops is None:
+                unknown += 1
+            else:
+                read += 1
+        self.pops_expected = expected
+        self.pops_read = read
+        self.pops_unknown = unknown
         log.info("pops sampled on %d/%d towers (total %d) at round %d", got, len(self.model.towers), total,
                  self.rounds_done)
         from .dist.trace import note

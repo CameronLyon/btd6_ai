@@ -18,7 +18,7 @@ from btd6ai.dist.httpapi import ApiError, DiskGuard, header_value, public_error
 from btd6ai.dist.httpapi import Client as HttpClient
 from btd6ai.dist.identity import load_or_create
 from btd6ai.dist.journal import Journal
-from btd6ai.dist.paths import cache_dir, inbox_dir, safe_id, status_path
+from btd6ai.dist.paths import cache_dir, inbox_dir, open_start_path, safe_id, status_path
 from btd6ai.dist import LEGACY_PROFILE, profile_from_packet
 from btd6ai.dist.protocol import API, compatibility_errors, fingerprint, sha256_bytes, utc_now
 from btd6ai.dist.recorder import GameRecorder
@@ -328,7 +328,15 @@ class DistSession:
         self.recorder = None
         self.game_id = ""
         self.game_started = 0.0
+        self.start_accepted = False
+        self.start_loop = False
+        self._start_attempts = []
+        self.server_held = False
+        self.env = None
+        self.last_game_towers = []
+        self.pops_uploaded = None
         self.frozen = {}
+        self._load_open_start()
         self.knowledge_before = {}
         self._lock = threading.Lock()
         self._threads = []
@@ -1337,6 +1345,7 @@ class DistSession:
     def attach(self, agent, env):
         """Load the verified server weights into memory. Never writes them back."""
         agent.distributed = True
+        self.env = env
         if self.profile_error:
             self.ready = False
             self.block_reason = self.profile_error
@@ -1413,7 +1422,7 @@ class DistSession:
         if self._calibration_active or str((self.calibration_job or {}).get("status") or "") in (
                 "scanning", "submitting", "submitted"):
             return False
-        if self.killed or self.corrupt_block or self.block_reason:
+        if self.killed or self.corrupt_block or self.block_reason or self.server_held:
             return False
         if not self.installed or not self.ready:
             return False
@@ -1442,10 +1451,111 @@ class DistSession:
         self.attach(agent, env)
 
     # ---------------------------------------------------------------- play
+    def _load_open_start(self):
+        path = open_start_path(self.runs)
+        try:
+            with open(path, encoding="utf-8") as fh:
+                data = json.load(fh)
+        except (OSError, ValueError):
+            return
+        if isinstance(data, dict) and data.get("game_id") and data.get("accepted"):
+            self.game_id = str(data.get("game_id") or "")
+            self.start_accepted = True
+
+    def _save_open_start(self):
+        path = open_start_path(self.runs)
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            if not self.start_accepted or not self.game_id:
+                if os.path.isfile(path):
+                    os.remove(path)
+                return
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump({"game_id": self.game_id, "accepted": True, "at": utc_now()}, fh)
+            os.replace(tmp, path)
+        except OSError:
+            pass
+
+    def _clear_open_start(self):
+        self.start_accepted = False
+        self._save_open_start()
+
+    def _note_start_attempt(self):
+        now = time.time()
+        self._start_attempts = [t for t in self._start_attempts if now - t < 10.0]
+        self._start_attempts.append(now)
+        self.start_loop = len(self._start_attempts) >= 4
+
+    def _wait_start_jitter(self, retry_after=0.0):
+        delay = float(retry_after or 0.0)
+        if delay <= 0:
+            delay = 1.0 + (time.time() % 1.7)
+        delay = min(30.0, max(0.8, delay))
+        self.log.warning("game start is waiting %.1fs before another try", delay)
+        sleeper = getattr(self.http, "sleep", None) or time.sleep
+        sleeper(delay)
+
+    def _upload_open_game(self):
+        """Upload or keep any pending zip for the open start. A stored game clears the server lock."""
+        game_id = self.game_id
+        if not game_id:
+            return False
+        row = None
+        try:
+            row = self.journal.get(self.map_id, game_id)
+        except Exception:
+            row = None
+        if row and row.get("status") != "stored":
+            try:
+                self._upload_game(self.map_id, game_id)
+            except Exception as exc:
+                self.log.warning("could not upload the open game %s (%s)", game_id, exc)
+        try:
+            row = self.journal.get(self.map_id, game_id)
+        except Exception:
+            row = None
+        if row and row.get("status") == "stored":
+            self._clear_open_start()
+            self.game_id = ""
+            return True
+        return False
+
+    def _reconnect_to_clear_start(self):
+        """An unfinished start is cleared when this trainer disconnects or connects again."""
+        if self.session_id and self.connected:
+            try:
+                self.http.call("POST", API + "/trainers/disconnect", body={
+                    "device_id": self.identity["device_id"],
+                    "session_id": self.session_id,
+                    "requested_at": utc_now(),
+                }, timeout=5.0)
+            except ApiError:
+                pass
+        self.connected = False
+        self.session_id = ""
+        self.http.session_id = ""
+        self.connection = "stale_session"
+        self._clear_open_start()
+        self.game_id = ""
+        try:
+            with self._net:
+                self._ensure_session_locked()
+        except Exception as exc:
+            self.log.warning("reconnect after an open start failed (%s)", exc)
+
     def begin_game(self, env, agent):
+        self.env = env
         self.promote_pending(agent, env)
         if not self.ready_for_game():
             return False
+        if self.start_accepted and self.game_id and not self.in_game:
+            if not self._upload_open_game():
+                self.log.warning("a game start is still open (%s). Reconnecting so the server can clear it.", self.game_id)
+                self._reconnect_to_clear_start()
+                self.hud["task"] = "waiting to start"
+                self.publish_status()
+                return False
         self.apply_runtime(env)
         if self._needs_alignment() and not self.slots_are_canonical(env):
             self.ready = False
@@ -1460,6 +1570,7 @@ class DistSession:
         self.game_id = str(uuid.uuid4())
         self.game_started = time.time()
         self.in_game = True
+        self.start_accepted = False
         env._highlight = {"runs": self.runs, "game_id": self.game_id}
         env._highlight_taken = False
         self.frozen = {
@@ -1500,15 +1611,38 @@ class DistSession:
             "exploration": self.explore_percent,
         }
         if self.connected and self.session_id and self.connection == "connected" and not self.http.auth_blocked:
+            self._note_start_attempt()
             try:
                 self.http.call("POST", API + "/games/start", body=started)
+                self.start_accepted = True
+                self.start_loop = False
+                self._save_open_start()
             except ApiError as exc:
-                # A missing live start is allowed. The upload still uses the same game id.
                 detail = public_error(exc.body, self.identity.get("trainer_token") or "")
-                self.log.warning("game start was not acknowledged (%s %s). The game will still upload.", exc.status, detail)
                 if self._closed:
                     pass
-                elif exc.status == 401:
+                elif exc.status == 409:
+                    self.log.warning("game start was refused (%s %s). The open game must be uploaded or the trainer must reconnect.",
+                                     exc.status, detail)
+                    self.in_game = False
+                    self.start_accepted = False
+                    self.game_id = ""
+                    self._reconnect_to_clear_start()
+                    self.block_reason = detail or "Finish or upload the current game before starting another"
+                    self.hud["task"] = "waiting to start"
+                    self.publish_status()
+                    return False
+                elif exc.status == 429:
+                    self.log.warning("game start was rate limited (%s %s). Waiting before another start.", exc.status, detail)
+                    self._wait_start_jitter(exc.retry_after)
+                    self.in_game = False
+                    self.game_id = ""
+                    self.hud["task"] = "waiting to start"
+                    self.publish_status()
+                    return False
+                # A missing live start is allowed. The upload still uses the same game id.
+                self.log.warning("game start was not acknowledged (%s %s). The game will still upload.", exc.status, detail)
+                if exc.status == 401:
                     self.connected = False
                     self.session_id = ""
                     self.connection = "stale_session"
@@ -1521,6 +1655,11 @@ class DistSession:
                     self.block_reason = detail or "waiting for the host to approve this trainer"
                     self._schedule_enroll()
         self.publish_status()
+        try:
+            from btd6ai import troubleshoot
+            troubleshoot.collect(self.runs, env=env, session=self, extra={"game_started": True})
+        except Exception:
+            pass
         return True
 
     def note_step(self, env, obs, mask, action, reason, info):
@@ -1539,16 +1678,37 @@ class DistSession:
             outcome = "abort"
         arrays = episode_arrays(agent)
         recorder = self.recorder or GameRecorder()
+        tower_rows = []
         if getattr(env, "model", None) is not None:
+            recovery = getattr(env, "pop_recovery", None) or {}
             for tw in env.model.towers:
                 fact = env.model.tower_facts(tw, getattr(env, "rounds_done", env.model.round_now))
-                recorder.pops.append({
+                targeting = ""
+                try:
+                    targeting = env.model.target_name(tw)
+                except Exception:
+                    targeting = ""
+                seen = getattr(tw, "target_mismatch", None)
+                if isinstance(seen, dict) and seen.get("seen"):
+                    targeting = str(seen.get("seen"))
+                step = recovery.get(int(tw.slot), "read" if fact["pops_known"] else "unknown")
+                row = {
                     "at": utc_now(), "tower": fact["tower"], "slot": fact["slot"],
                     "pops": fact["pops"], "state": "read" if fact["pops_known"] else "unknown",
                     "counter_kind": fact["counter_kind"], "total_spent": fact["total_spent"],
                     "placed_round": fact["placed_round"], "observed_round": fact["observed_round"],
                     "rounds_owned": fact["rounds_owned"], "tiers": fact["tiers"],
-                    "read_age": fact["read_age"]})
+                    "read_age": fact["read_age"], "targeting": targeting,
+                    "pop_ok": bool(fact["pops_known"] or fact["counter_kind"] == "none"),
+                    "pop_recovery": step}
+                recorder.pops.append(row)
+                tower_rows.append(row)
+        self.last_game_towers = tower_rows
+        self.pops_uploaded = len(tower_rows)
+        try:
+            env.last_game_towers = tower_rows
+        except Exception:
+            pass
         try:
             after = snapshot_knowledge(env.model.k)
         except Exception:
@@ -1589,14 +1749,46 @@ class DistSession:
             "protocol_version": PROTOCOL_VERSION,
             "monkey_knowledge": False,
         }
+        hud_round = getattr(env, "end_hud_round", None)
+        if hud_round is None and not getattr(env, "hud_round_failed", False):
+            hud_round = getattr(env, "hud_round", None)
+        if getattr(env, "hud_round_failed", False):
+            hud_round = None
         result_body = {
             "outcome": outcome,
             "last_round": int(getattr(env, "rounds_done", 0) or 0),
+            "rounds_done": int(getattr(env, "rounds_done", 0) or 0),
+            "hud_round": None if hud_round is None else int(hud_round),
             "partial": partial,
             "technical_failure": outcome in ("abort", "crash", "tracking_loss", "timeout"),
             "summary": result or {},
         }
         diagnostics = recorder.diagnostics(outcome)
+        game = getattr(env, "game", None)
+        diagnostics["opening_cash"] = getattr(env, "opening_cash", None)
+        diagnostics["money_ocr"] = str(getattr(game, "money_ocr", None) or getattr(env, "money_ocr", None) or "ok")
+        diagnostics["cash_unreadable"] = bool(getattr(game, "cash_unreadable", False) or getattr(env, "cash_unreadable", False))
+        diagnostics["cash_recovery_failed"] = bool(
+            getattr(game, "cash_recovery_failed", False) or getattr(env, "cash_recovery_failed", False))
+        diagnostics["cash_crop_adjusted"] = bool(
+            getattr(game, "cash_crop_adjusted", False) or getattr(env, "cash_crop_adjusted", False))
+        expected = getattr(env, "pops_expected", None)
+        if expected is None:
+            expected = sum(1 for row in tower_rows if row.get("counter_kind") != "none")
+        read_n = getattr(env, "pops_read", None)
+        unknown_n = getattr(env, "pops_unknown", None)
+        if read_n is None:
+            read_n = sum(1 for row in tower_rows if row.get("pops") is not None)
+        if unknown_n is None:
+            unknown_n = sum(1 for row in tower_rows if row.get("counter_kind") != "none" and row.get("pops") is None)
+        diagnostics["pops_expected"] = int(expected or 0)
+        diagnostics["pops_read"] = int(read_n or 0)
+        diagnostics["pops_unknown"] = int(unknown_n or 0)
+        diagnostics["pops_recovery_used"] = bool(getattr(env, "pops_recovery_used", False))
+        diagnostics["hud_round"] = result_body["hud_round"]
+        diagnostics["hud_round_failed"] = bool(getattr(env, "hud_round_failed", False))
+        if diagnostics["hud_round_failed"]:
+            diagnostics.setdefault("flags", []).append("hud_round_read_failed")
         highlight = None
         if outcome in ("victory", "defeat"):
             try:
@@ -1637,10 +1829,23 @@ class DistSession:
         self._upload_game(meta["map_id"], meta["game_id"])
         self._note_archive(outcome, partial)
         env._highlight = None
-        self.game_id = ""
+        stored = False
+        try:
+            row = self.journal.get(meta["map_id"], meta["game_id"])
+            stored = bool(row and row.get("status") == "stored")
+        except Exception:
+            stored = False
+        if stored or not self.start_accepted:
+            self._clear_open_start()
+            self.game_id = ""
         self.recorder = None
         self.hud["task"] = "between games"
         self.publish_status()
+        try:
+            from btd6ai import troubleshoot
+            troubleshoot.collect(self.runs, env=env, session=self)
+        except Exception:
+            pass
         return digest
 
     def _note_archive(self, outcome, partial):
@@ -1684,6 +1889,8 @@ class DistSession:
         row["duplicate"] = bool((reply or {}).get("duplicate"))
         row["last_error"] = ""
         self.review = reply if isinstance(reply, dict) else {}
+        if str(row.get("game_id") or "") and str(row.get("game_id") or "") == str(self.game_id or ""):
+            self._clear_open_start()
         if review in ("held", "rejected"):
             held = os.path.join(cache_dir(self.runs, row.get("map_id") or self.map_id, "held"), row["game_id"] + ".zip")
             try:
@@ -1813,6 +2020,7 @@ class DistSession:
         self.enforce_hold(env)
 
     def poll(self, env, agent):
+        self.env = env
         self.pump(env, agent)
         self._live_alignment(env)
         self.enforce_hold(env)
@@ -2901,6 +3109,7 @@ class DistSession:
             "alignment_rms": self._finite_rms(),
             "disabled_slots": len(self.disabled_slots),
         }
+        body.update(self._heartbeat_health())
         job = self.calibration_job or {}
         scanning = bool(self._calibration_active) or str(job.get("status") or "") in ("scanning", "submitting")
         if self.in_game:
@@ -2965,7 +3174,16 @@ class DistSession:
             elif (self.calibration_job or {}).get("id") and str((self.calibration_job or {}).get("status") or "") in (
                     "scanning", "submitting", "submitted"):
                 self._poll_calibration_status()
+            held = reply.get("held") or reply.get("trainer_held") or reply.get("on_hold") or reply.get("play_blocked")
+            self.server_held = bool(held)
+            if self.server_held:
+                self.block_reason = public_error(reply, self.identity.get("trainer_token") or "") or "the server has put this trainer on hold"
         self.publish_status()
+        try:
+            from btd6ai import troubleshoot
+            troubleshoot.collect(self.runs, env=self.env, session=self)
+        except Exception:
+            pass
 
     def _ws_loop(self):
         from btd6ai.dist.ws import client_connect
@@ -3175,6 +3393,45 @@ class DistSession:
         self.connection = "stopped"
         self.block_reason = ""
         self.publish_status()
+
+
+    def _heartbeat_health(self):
+        """Screen size, DPI, cash health, and round counts for every heartbeat."""
+        from btd6ai import winutil
+        env = self.env
+        game = getattr(env, "game", None) if env is not None else None
+        window = winutil.game_client_size()
+        screen = getattr(game, "screen", None)
+        width = int(window[0]) if window else 0
+        height = int(window[1]) if window else 0
+        if width <= 0 or height <= 0:
+            width = int(getattr(screen, "w", 0) or 0)
+            height = int(getattr(screen, "h", 0) or 0)
+        if width <= 0 or height <= 0:
+            width, height = _measured_screen()
+        width = min(7680, max(320, int(width or 0) or 320))
+        height = min(4320, max(240, int(height or 0) or 240))
+        dpi = int(winutil.display_dpi() or 96)
+        dpi = min(480, max(48, dpi))
+        money_ocr = str(getattr(game, "money_ocr", None) or getattr(env, "money_ocr", None) or "ok")
+        if money_ocr not in ("ok", "unreadable", "recovered", "estimated"):
+            money_ocr = "ok"
+        payload = {
+            "screen_width": width,
+            "screen_height": height,
+            "dpi": dpi,
+            "money_ocr": money_ocr,
+            "disabled_slots": len(self.disabled_slots),
+        }
+        if self.in_game and env is not None:
+            hud_round = getattr(env, "hud_round", None)
+            if hud_round is not None:
+                try:
+                    payload["hud_round"] = min(200, max(0, int(hud_round)))
+                except (TypeError, ValueError):
+                    pass
+            payload["completed_rounds"] = min(200, max(0, int(getattr(env, "rounds_done", 0) or 0)))
+        return payload
 
 
 def _measured_screen():

@@ -654,6 +654,60 @@ def money_strip_trim_ignores_bare_white_scenery_next_to_the_counter():
 
 
 @test
+def cash_trim_keeps_the_amount_and_stops_before_the_banana():
+    from btd6ai.game_io import trim_money, OCR, parse_int
+
+    img = np.full((50, 220, 3), (40, 90, 50), np.uint8)
+    img[8:42, 8:78] = (0, 0, 0)
+    img[12:38, 12:74] = (255, 255, 255)
+    # Anti-aliased dollar-sign edge: chromatic, but not the banana's yellow-green.
+    img[10:40, 18:28] = (40, 70, 180)
+    img[8:42, 18:28] = (0, 0, 0)
+    img[14:36, 20:26] = (255, 255, 255)
+    img[6:46, 150:200] = (40, 210, 230)                           # banana
+    out = trim_money(img)
+    assert out.shape[1] >= 60, out.shape
+    assert out.shape[1] < 140, out.shape
+
+    path = os.path.join("debug", "money_strip.png")
+    if os.path.isfile(path):
+        live = cv2.imread(path)
+        if live is not None:
+            trimmed = trim_money(live)
+            assert trimmed.shape[1] >= 40, trimmed.shape
+            ocr = OCR({"ocr": {"backend": "auto", "threshold": 190, "scale": 3}})
+            texts = [ocr.text(v) for v in ocr.variants(trimmed)]
+            assert any(parse_int(t) == 370 for t in texts), texts
+
+
+@test
+def a_cash_peek_does_not_start_a_full_crop_recovery():
+    from btd6ai.game_io import Game
+
+    g = Game.__new__(Game)
+    g.cfg = {"regions": {"money": [10, 10, 40, 20]}}
+    g.last_cash = 232
+    g.money_ocr = "ok"
+    recovered = {"n": 0}
+    g._close_panel_for_cash = lambda: True
+    g._read_number = lambda *a, **k: None
+    g.recover_cash = lambda *a, **k: recovered.__setitem__("n", recovered["n"] + 1) or 12
+    assert g.peek_money() is None
+    assert recovered["n"] == 0
+
+
+@test
+def a_real_balance_under_100_is_not_treated_as_a_clipped_crop():
+    from btd6ai.game_io import Game
+
+    g = Game.__new__(Game)
+    g.last_cash = 232
+    assert g._money_agrees(12, recent=232) is True
+    assert g._money_agrees(5, recent=512) is False
+    assert g._money_agrees(512, recent=232) is True
+
+
+@test
 def a_locked_mode_means_its_prerequisite_is_not_done():
     from btd6ai import campaign as C
     st = {mo["id"]: "done" for mo in C.MODES}
@@ -4966,11 +5020,14 @@ def a_stable_money_reading_above_the_ceiling_is_income_not_junk():
     g.cfg = {"regions": {"money": [100, 100, 200, 130]}}
     g.screen, g.ocr, g._rejected = Screen(), Ocr("4.676"), 99          # _rejected=99: no debug images written by the test
     g.sleep = lambda s: None
+    pauses = {"n": 0}
+    g.open_pause = lambda: pauses.__setitem__("n", pauses["n"] + 1) or False
     try:
         g.read_money(ceiling=1246)
         raise AssertionError("a reading above the ceiling must not be returned by read_money")
     except GameStateError as e:
         assert e.over is not None and e.over[0] == 4676 and e.over[1] >= 2, e.over
+    assert pauses["n"] == 0, "a stable over-ceiling cash read must not open settings"
     assert g.read_money() == 4676                                      # no ceiling -> read as normal
 
     # 2) the env accepts it only when it is read stably on all three looks and never goes down
@@ -6476,6 +6533,150 @@ def the_highlight_photo_is_the_field_not_the_defeat_card():
     env2.game.shown = field
     env2._capture_highlight()                              # Review Map shows the field
     assert load_highlight(runs, "nocard")
+
+
+@test
+def cash_recovery_closes_the_panel_and_restores_a_failed_wider_crop():
+    from btd6ai.game_io import Game
+
+    g = Game.__new__(Game)
+    g.cfg = {
+        "regions": {"money": [100, 40, 80, 30]},
+        "screen": {"w": 1920, "h": 1080},
+        "pops": {},
+        "reset": {"restart": [{"x": 10, "y": 10}]},
+    }
+    g.screen = type("S", (), {"w": 1920, "h": 1080})()
+    g._money_crop_orig = [100, 40, 80, 30]
+    g._pop_crop_orig = {}
+    g.money_ocr = "ok"
+    g.cash_unreadable = False
+    g.cash_recovery_failed = False
+    g.cash_crop_adjusted = False
+    g.cash_tried = ""
+    g.panel_covered_cash = False
+    g.last_cash = 650
+    g.last_over = None
+    closed = {"n": 0}
+    reads = {"n": 0}
+
+    def panel_open():
+        return "left" if closed["n"] == 0 else None
+
+    def ensure_closed():
+        closed["n"] += 1
+
+    def plain(ceiling=None, rect=None, tries=4):
+        reads["n"] += 1
+        return None
+
+    pauses = {"n": 0}
+
+    def open_pause():
+        pauses["n"] += 1
+        return False
+
+    g.panel_open = panel_open
+    g.ensure_closed = ensure_closed
+    g._read_money_plain = plain
+    g._write_cash_debug = lambda: None
+    g.open_pause = open_pause
+    g.dismiss_pause = lambda: False
+    g.state = lambda frame=None: "idle"
+    g.sleep = lambda _s: None
+    got = g.recover_cash(required=True, recent=650)
+    assert closed["n"] >= 1
+    assert got is None
+    assert pauses["n"] == 1
+    assert reads["n"] > 2
+    assert g.money_ocr == "unreadable"
+    assert g.cash_recovery_failed is True
+    assert g.cfg["regions"]["money"] == [100, 40, 80, 30]
+    assert g.cash_crop_adjusted is False
+    reads_after_fail = reads["n"]
+    got = g.recover_cash(required=True, recent=650)
+    assert got is None
+    assert pauses["n"] == 1
+    assert reads["n"] > reads_after_fail
+
+    menu = {"open": False}
+
+    def plain_after_pause(ceiling=None, rect=None, tries=4):
+        if pauses["n"] >= 2 and rect is None and not menu["open"]:
+            return 640
+        return None
+
+    def open_pause_ok():
+        pauses["n"] += 1
+        menu["open"] = True
+        return True
+
+    def dismiss_pause_ok():
+        menu["open"] = False
+        return True
+
+    pauses["n"] = 1
+    g._pause_cash_used = False
+    g._pause_cash_at = 0.0
+    g._read_money_plain = plain_after_pause
+    g.open_pause = open_pause_ok
+    g.dismiss_pause = dismiss_pause_ok
+    g.state = lambda frame=None: "paused" if menu["open"] else "idle"
+    got = g.recover_cash(required=True, recent=650)
+    assert got == 640
+    assert g.money_ocr == "recovered"
+    assert pauses["n"] >= 2
+    assert menu["open"] is False
+
+
+@test
+def troubleshoot_snapshot_lists_regions_and_unknown_towers():
+    import tempfile
+    from btd6ai.troubleshoot import collect, read_snapshot, tower_lines
+
+    runs = tempfile.mkdtemp()
+    cfg = {
+        "screen": {"w": 1920, "h": 1080},
+        "regions": {"money": [10, 10, 40, 20], "lives": [60, 10, 40, 20], "round": [100, 10, 40, 20]},
+        "pops": {"y": 40, "h": 20, "left_cx": 80, "right_cx": 200, "half_w": 30, "bar_y": 20, "bar_h": 16,
+                 "review": {"open": [300, 400], "back": [500, 500]}},
+    }
+    payload = collect(runs, extra={"cfg": cfg, "last_game": [{
+        "tower": "dart_monkey", "slot": 1, "pops": None, "counter_kind": "pops",
+        "total_spent": 200, "placed_round": 0, "rounds_owned": 4, "tiers": [0, 0, 0],
+        "targeting": "First", "pop_ok": False, "pop_recovery": "unknown",
+    }]})
+    saved = read_snapshot(runs)
+    assert saved["regions"]
+    assert any(row["kind"] == "cash" for row in saved["regions"])
+    lines = tower_lines(saved["towers"])
+    assert "unknown" in lines[0]
+    assert payload["tower_lines"]
+
+
+@test
+def v2_replay_rows_are_1144_wide():
+    from btd6ai.campaign import TOWER_LIST
+    from btd6ai.dqn import DQNAgent
+    from btd6ai.heroes import hero_by_id, tower_spec
+    cfg = make_cfg(32)
+    cfg["towers"] = [dict(t) for t in TOWER_LIST]
+    cfg["towers"].append(tower_spec(hero_by_id("silas"), True))
+    cfg["observation"] = {
+        "obs_dim": 1144,
+        "obs_schema": "7+5T+T_target+9_threat+64*13+64*2_age_v2",
+        "board_slots": 64,
+        "tower_feats": 13,
+        "preprocessing": "legacy-screen-normalized-v1+reward-only-raw-v2",
+    }
+    env_model = BuildModel(cfg, Knowledge(None), np.random.default_rng(0))
+    assert env_model.obs_dim == 1144
+    agent = DQNAgent(env_model.obs_dim, env_model.n_actions, cfg["agent"], np.random.default_rng(1))
+    obs = env_model.features(650, 200, 0)
+    assert obs.shape == (1144,)
+    agent.remember(obs, 0, 1.0, obs, np.ones(env_model.n_actions, bool), 1.0)
+    assert agent.replay.s.shape[1] == 1144
+    assert int(agent.replay.n) >= 1
 
 
 if __name__ == "__main__":

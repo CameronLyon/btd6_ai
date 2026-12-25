@@ -120,8 +120,8 @@ def trim_money(img, gap=14, pad=5):
     """Crop the cash strip to the digits and leave the banana icon beside them.
 
     The banana sits inside the money box. One OCR look reads its highlight as an extra digit
-    ('$331' -> '3317', '$186' -> '1867'). The digits are grey; the banana is coloured, so the
-    crop stops before the first coloured column after the number.
+    ('$331' -> '3317', '$186' -> '1867'). The digits are grey; the banana is yellow-green, so the
+    crop stops before the banana and keeps the whole amount.
     """
     if img is None or getattr(img, "ndim", 0) != 3 or img.shape[1] < 8:
         return img
@@ -129,6 +129,10 @@ def trim_money(img, gap=14, pad=5):
     coloured = chroma >= 28
     white = img.min(axis=2) >= 215
     dark = img.max(axis=2) <= 70
+    # The banana is yellow-green. Anti-aliased '$' and digit edges are also chromatic, but their hue stays
+    # near red/orange, so hue is what separates a real banana column from the number itself.
+    hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
+    banana = (hsv[:, :, 0] >= 35) & (hsv[:, :, 0] <= 100) & (hsv[:, :, 1] >= 18)
     cols = np.where((white.sum(axis=0) >= 2) & (dark.sum(axis=0) >= 2))[0]
     if cols.size == 0:
         return trim_to_text(img, gap=gap, pad=pad)
@@ -138,14 +142,21 @@ def trim_money(img, gap=14, pad=5):
         c = int(c)
         if c - end > gap:
             break
-        # A coloured column after the digits is the banana, not another digit.
-        if c > start + 8 and float(coloured[:, c].mean()) >= 0.25 and float(chroma[:, c].mean()) >= 12:
+        # A banana column after the digits is not another digit. The '$' edge can contain a few
+        # yellow-green pixels, but its mean hue stays with the digits, so the crop keeps the amount.
+        if (c > start + 8 and float(hsv[:, c, 0].mean()) >= 40
+                and float(banana[:, c].mean()) >= 0.25):
             break
         end = c
     right = end + 1
-    while right < img.shape[1] and right <= end + pad and float(coloured[:, right].mean()) < 0.25:
+    while (right < img.shape[1] and right <= end + pad
+           and not (float(hsv[:, right, 0].mean()) >= 40 and float(banana[:, right].mean()) >= 0.25)):
         right += 1
-    return img[:, max(0, start - pad): right]
+    trimmed = img[:, max(0, start - pad): right]
+    # A misfire that keeps only the '$' leaves a sliver the OCR cannot read. Keep the untrimmed strip then.
+    if trimmed.shape[1] < 16:
+        return img
+    return trimmed
 
 
 def parse_int(text):
@@ -1152,6 +1163,16 @@ class Game:
         self._safe_known = placeable_cells(cfg) is not None or bool(cfg.get("slots"))    # else: no map data to pick them from
         self._obstacle_click = clickoff_spot(cfg, self.screen.w, self.screen.h)
         log.info("click-off spot: %s", self._obstacle_click)
+        self.money_ocr = "ok"
+        self.cash_unreadable = False
+        self.cash_recovery_failed = False
+        self.cash_crop_adjusted = False
+        self.cash_tried = ""
+        self.panel_covered_cash = False
+        self.last_cash = None
+        self._money_crop_orig = list((self.cfg.get("regions") or {}).get("money") or [])
+        self._pop_crop_orig = dict(self.cfg.get("pops") or {})
+        self._load_runtime_crops()
 
     def _check_setup(self):
         problems = []
@@ -1360,10 +1381,62 @@ class Game:
 
     MONEY_LEFT_EXT = 24      # px the money strip is moved left in the last-resort read (see _read_number)
 
-    def _read_number(self, region_name, parser, tries=4, need=2, ceiling=None, votes=None):
+    def _runtime_crop_path(self, name):
+        return os.path.join("debug", name)
+
+    def _load_runtime_crops(self):
+        """Keep a widened cash or pop crop from a previous successful recovery on this PC."""
+        money_path = self._runtime_crop_path("cash_crop.json")
+        try:
+            with open(money_path, encoding="utf-8") as fh:
+                saved = json.load(fh)
+            rect = saved.get("money") if isinstance(saved, dict) else None
+            if isinstance(rect, list) and len(rect) == 4:
+                self.cfg.setdefault("regions", {})["money"] = [int(v) for v in rect]
+                self.cash_crop_adjusted = True
+        except (OSError, ValueError, TypeError):
+            pass
+        pop_path = self._runtime_crop_path("pop_crop.json")
+        try:
+            with open(pop_path, encoding="utf-8") as fh:
+                saved = json.load(fh)
+            if isinstance(saved, dict):
+                pops = self.cfg.setdefault("pops", {})
+                for key in ("y", "h", "half_w", "left_cx", "right_cx"):
+                    if saved.get(key) is not None:
+                        pops[key] = int(saved[key])
+        except (OSError, ValueError, TypeError):
+            pass
+
+    def _save_runtime_crop(self, name, payload):
+        try:
+            os.makedirs("debug", exist_ok=True)
+            path = self._runtime_crop_path(name)
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(payload, fh)
+            os.replace(tmp, path)
+        except OSError:
+            pass
+
+    def _restore_money_crop(self):
+        orig = getattr(self, "_money_crop_orig", None)
+        if orig:
+            self.cfg.setdefault("regions", {})["money"] = list(orig)
+        self.cash_crop_adjusted = False
+
+    def _restore_pop_crop(self):
+        if self._pop_crop_orig:
+            pops = self.cfg.setdefault("pops", {})
+            for key in ("y", "h", "half_w", "left_cx", "right_cx"):
+                if key in self._pop_crop_orig:
+                    pops[key] = self._pop_crop_orig[key]
+
+    def _read_number(self, region_name, parser, tries=4, need=2, ceiling=None, votes=None, rect=None):
         """OCR a HUD number. Each screen capture is read through several image variants; the value
         wins once at least `need` readings agree and it leads the runner-up. None if it never settles."""
-        rect = self.cfg["regions"].get(region_name)
+        if rect is None:
+            rect = self.cfg["regions"].get(region_name)
         if rect is None:
             return None
         if region_name == "money":      # digits only (no $ sign); widen so 4-5 digit amounts aren't clipped
@@ -1402,7 +1475,9 @@ class Game:
             for _ in range(n_tries):
                 img = self.screen.grab(rect)
                 if trim and region_name == "money":
-                    img = trim_money(img)
+                    trimmed = trim_money(img)
+                    if trimmed is not None and getattr(trimmed, "shape", [0, 0])[1] >= 16:
+                        img = trimmed
                 elif trim and region_name == "lives":
                     img = trim_to_text(img)
                 for vi, v in enumerate(self.ocr.variants(img)):
@@ -1593,6 +1668,74 @@ class Game:
                 if not trim and lone_pop_zero(self.ocr, masked):
                     return 0
                 self.sleep(0.1)
+        recovered = self._recover_pop_crop(tower=tower, debug_dir=debug_dir)
+        if recovered is not None:
+            return recovered
+        return None
+
+    def _recover_pop_crop(self, tower=None, debug_dir=None):
+        """A slightly shifted and wider pop crop. Keep it only when the count is stable."""
+        pc = self.cfg.get("pops") or {}
+        orig = dict(self._pop_crop_orig or pc)
+        frame = self.frame()
+        side = self._panel_side(frame)
+        if side is None:
+            return None
+        dx = _live_px(self.cfg, 8, "x")
+        dy = _live_px(self.cfg, 4, "y")
+        wide = _live_px(self.cfg, 20, "x")
+        trials = (
+            {"half_w": int(orig.get("half_w") or pc.get("half_w") or 0) + wide},
+            {"y": max(0, int(orig.get("y") or 0) - dy)},
+            {"y": int(orig.get("y") or 0) + dy},
+            {side + "_cx": int(orig.get(side + "_cx") or pc.get(side + "_cx") or 0) - dx},
+            {side + "_cx": int(orig.get(side + "_cx") or pc.get(side + "_cx") or 0) + dx},
+        )
+        for change in trials:
+            pops = self.cfg.setdefault("pops", {})
+            pops.update(change)
+            got = self._read_pops_once(tower=tower, debug_dir=debug_dir)
+            if got is not None:
+                self._save_runtime_crop("pop_crop.json", {
+                    "y": int(pops.get("y") or 0),
+                    "h": int(pops.get("h") or 0),
+                    "half_w": int(pops.get("half_w") or 0),
+                    "left_cx": int(pops.get("left_cx") or 0),
+                    "right_cx": int(pops.get("right_cx") or 0),
+                })
+                log.info("pop count recovered with an adjusted crop: %s", got)
+                return got
+            self._restore_pop_crop()
+        self._restore_pop_crop()
+        return None
+
+    def _read_pops_once(self, tower=None, debug_dir=None):
+        pc = self.cfg["pops"]
+        frame = self.frame()
+        side = self._panel_side(frame)
+        if side is None:
+            return None
+        cx = int(pc[side + "_cx"]) + self._pop_dx(tower)
+        crop = frame[pc["y"]: pc["y"] + pc["h"], max(0, cx - pc["half_w"]): cx + pc["half_w"]]
+        masked = self._blank_pop_icon(crop)
+        seen = Counter()
+        pictures = [masked, crop]
+        digits = pop_digit_crop(masked)
+        if digits is not None:
+            pictures.append(digits)
+        if debug_dir:
+            save_debug_image("pops_recover_crop.png", crop, keep_prefix="pops_", keep=4)
+        for img in pictures:
+            for v in self.ocr.variants(img):
+                txt = self.ocr.text(v)
+                for val, wt in money_votes(txt):
+                    seen[val] += wt
+                n = parse_int(txt)
+                if n is not None and not any(val == n for val, _wt in money_votes(txt)):
+                    seen[n] += 1
+        top = seen.most_common(2)
+        if top and top[0][1] >= 2 and (len(top) == 1 or top[0][1] > top[1][1]):
+            return top[0][0]
         return None
 
     # Words the targeting button can show. The four ordinary ones are what Tab cycles.
@@ -1672,19 +1815,243 @@ class Game:
             save_debug_image("money_strip.png", img, keep_prefix="after_", keep=0)
         log.info("money strip %s -> %s", tag, texts)
 
-    def read_money(self, ceiling=None):
-        v = self._read_number("money", parse_int, ceiling=ceiling, votes=money_votes)
+    def _money_agrees(self, value, recent=None):
+        if value is None:
+            return False
+        try:
+            value = int(value)
+        except (TypeError, ValueError):
+            return False
+        if value < 0 or value > 500000:
+            return False
+        if recent is None:
+            recent = getattr(self, "last_cash", None)
+        if recent is None:
+            return True
+        try:
+            recent = int(recent)
+        except (TypeError, ValueError):
+            return True
+        # A clipped crop can turn $512 into $5. A purchase can also leave $12, which is a real balance.
+        if recent >= 100 and 0 < value < 10 and str(int(recent)).startswith(str(int(value))):
+            return False
+        if recent > 0 and value > max(recent * 8, recent + 50000):
+            return False
+        return True
+
+    def _adjusted_money_rects(self):
+        orig = list(getattr(self, "_money_crop_orig", None) or (self.cfg.get("regions") or {}).get("money") or [])
+        if len(orig) != 4:
+            return []
+        screen = getattr(self, "screen", None)
+        sw = int(getattr(screen, "w", 0) or 0)
+        sh = int(getattr(screen, "h", 0) or 0)
+        if sw <= 0 or sh <= 0:
+            return []
+        dx = _live_px(self.cfg, 6, "x")
+        dy = _live_px(self.cfg, 4, "y")
+        wide = _live_px(self.cfg, 16, "x")
+        tall = _live_px(self.cfg, 8, "y")
+        x, y, w, h = [int(v) for v in orig]
+        shifts = ((-dx, 0), (dx, 0), (0, -dy), (0, dy), (-dx, -dy), (dx, dy), (0, 0))
+        out = []
+        for sx, sy in shifts:
+            nx = max(0, x + sx - wide // 2)
+            ny = max(0, y + sy - tall // 2)
+            nw = min(sw - nx, w + wide)
+            nh = min(sh - ny, h + tall)
+            if nw > 8 and nh > 8:
+                out.append([nx, ny, nw, nh])
+        return out
+
+    def _close_panel_for_cash(self):
+        covered = False
+        try:
+            covered = self.panel_open() is not None
+        except Exception:
+            covered = False
+        if covered:
+            self.panel_covered_cash = True
+            try:
+                self.ensure_closed()
+            except Exception:
+                pass
+        try:
+            still = self.panel_open() is not None
+        except Exception:
+            still = False
+        return not still
+
+    def _read_money_plain(self, ceiling=None, rect=None, tries=4):
+        kept_over = getattr(self, "last_over", None)
+        value = self._read_number("money", parse_int, tries=tries, ceiling=ceiling, votes=money_votes, rect=rect)
+        if value is None and getattr(self, "last_over", None) is None and kept_over is not None:
+            self.last_over = kept_over
+        return value
+
+    def _stable_over_ceiling(self):
+        over = getattr(self, "last_over", None)
+        return bool(over and over[0] is not None and int(over[1] or 0) >= 2)
+
+    def _accept_cash(self, value, recovered=False, tried=""):
+        self.money_ocr = "recovered" if recovered else "ok"
+        self.cash_unreadable = False
+        self.cash_recovery_failed = False
+        self.last_cash = int(value)
+        self.cash_tried = tried if recovered else ""
+        self._pause_cash_used = False
+        return int(value)
+
+    def _try_cash_crops(self, ceiling=None, recent=None, keep_adjusted=True):
+        """Close the panel, read the normal crop, then try a wider crop. Restore the original if the wider crop fails."""
+        closed = self._close_panel_for_cash()
+        if not closed:
+            log.warning("upgrade panel still open before the cash read")
+        value = self._read_money_plain(ceiling=ceiling)
+        if value is not None and self._money_agrees(value, recent):
+            return int(value), False
+        if self._stable_over_ceiling():
+            # The digits were read. They are only above this caller's ceiling, so the HUD is not covered.
+            return None, False
+        kept = None
+        for rect in self._adjusted_money_rects():
+            got = self._read_money_plain(ceiling=ceiling, rect=rect, tries=2)
+            if got is not None and self._money_agrees(got, recent):
+                kept = (rect, int(got))
+                break
+            if self._stable_over_ceiling():
+                break
+        if kept is not None:
+            rect, got = kept
+            if keep_adjusted:
+                self.cfg.setdefault("regions", {})["money"] = list(rect)
+                self.cash_crop_adjusted = True
+                self._save_runtime_crop("cash_crop.json", {"money": list(rect)})
+            log.info("cash recovered with an adjusted crop: $%d", got)
+            return got, True
+        self._restore_money_crop()
+        return None, False
+
+    def _pause_cash_allowed(self):
+        """Settings is a last resort. One open is enough until a cash read succeeds again."""
+        return not bool(getattr(self, "_pause_cash_used", False))
+
+    def recover_cash(self, required=True, ceiling=None, recent=None, allow_pause=True):
+        """One cash-recovery path. A covered HUD is a temporary screen problem, not a lost game."""
+        tried = []
+        self.cash_tried = ""
+        if not hasattr(self, "money_ocr"):
+            self.money_ocr = "ok"
+        if not hasattr(self, "cash_unreadable"):
+            self.cash_unreadable = False
+        if not hasattr(self, "cash_recovery_failed"):
+            self.cash_recovery_failed = False
+        if not hasattr(self, "cash_crop_adjusted"):
+            self.cash_crop_adjusted = False
+        if not hasattr(self, "last_cash"):
+            self.last_cash = None
+        if not hasattr(self, "_money_crop_orig"):
+            self._money_crop_orig = list((self.cfg.get("regions") or {}).get("money") or [])
+        tried.append("closing the upgrade panel")
+        tried.append("widening the crop")
+        value, adjusted = self._try_cash_crops(ceiling=ceiling, recent=recent)
+        if value is not None:
+            return self._accept_cash(value, recovered=adjusted, tried=", ".join(tried) if adjusted else "")
+        if self._stable_over_ceiling():
+            self.cash_tried = ""
+            return None
+        if required and allow_pause and self._pause_cash_allowed():
+            tried.append("opening and closing the pause menu")
+            self._pause_cash_used = True
+            self._pause_cash_at = time.time()
+            try:
+                self._cash_via_pause(ceiling=ceiling, recent=recent)
+            except Exception as exc:
+                log.warning("pause-menu cash recovery failed (%s)", exc)
+            tried.append("retrying the panel close and cash crops")
+            value, adjusted = self._try_cash_crops(ceiling=ceiling, recent=recent)
+            if value is not None:
+                return self._accept_cash(value, recovered=True, tried=", ".join(tried))
+            if self._stable_over_ceiling():
+                self.cash_tried = ", ".join(tried)
+                return None
+        elif required:
+            tried.append("retrying the panel close and cash crops")
+            value, adjusted = self._try_cash_crops(ceiling=ceiling, recent=recent)
+            if value is not None:
+                return self._accept_cash(value, recovered=True, tried=", ".join(tried))
+            if self._stable_over_ceiling():
+                self.cash_tried = ", ".join(tried)
+                return None
+        self.cash_tried = ", ".join(tried)
+        if required:
+            self.money_ocr = "unreadable"
+            self.cash_unreadable = True
+            self.cash_recovery_failed = True
+            self._write_cash_debug()
+        return None
+
+    def _cash_via_pause(self, ceiling=None, recent=None):
+        before = None
+        try:
+            before = self.state()
+        except Exception:
+            before = None
+        opened = False
+        try:
+            opened = self.open_pause()
+        except Exception as exc:
+            log.warning("could not open the pause menu for a cash recovery (%s)", exc)
+            opened = False
+        if not opened:
+            log.warning("pause menu did not open during cash recovery (state was %r)", before)
+        try:
+            paused = self.state() == "paused"
+        except Exception:
+            paused = False
+        if opened and not paused:
+            log.warning("settings click did not leave the game on the pause menu")
+        if not paused:
+            return None
+        closed = False
+        try:
+            closed = bool(self.dismiss_pause())
+        except Exception as exc:
+            log.warning("could not close the pause menu after cash recovery (%s)", exc)
+            closed = False
+        if not closed:
+            try:
+                closed = bool(self.dismiss_pause())
+            except Exception:
+                closed = False
+        try:
+            after = self.state()
+        except Exception:
+            after = None
+        if after == "paused":
+            log.warning("Continue did not return to the playing field")
+            return None
+        if after not in ("idle", "other", "defeat", "victory", None):
+            log.warning("after Continue the game state is %r, not the playing field", after)
+        return True
+
+    def _write_cash_debug(self):
+        n = getattr(self, "_failed", 0)
+        self._failed = n + 1
+        if n >= 4:
+            return
+        try:
+            rect = self.cfg["regions"]["money"]
+            rect = [rect[0], rect[1], min(rect[2] + _live_px(self.cfg, 120, "x"), self.screen.w - rect[0]), rect[3]]
+            save_debug_image("money_unreadable_%d.png" % n, self.screen.grab(rect), keep_prefix="money_unreadable_", keep=4)
+            save_debug_image("money_unreadable_%d_full.png" % n, self.frame(), keep_prefix="money_unreadable_", keep=4)
+        except Exception:
+            pass
+
+    def read_money(self, ceiling=None, allow_pause=True):
+        v = self.recover_cash(required=True, ceiling=ceiling, recent=getattr(self, "last_cash", None),
+                              allow_pause=allow_pause)
         if v is None:
-            n = getattr(self, "_failed", 0)
-            self._failed = n + 1
-            if n < 2:
-                try:
-                    rect = self.cfg["regions"]["money"]
-                    rect = [rect[0], rect[1], min(rect[2] + _live_px(self.cfg, 120, "x"), self.screen.w - rect[0]), rect[3]]
-                    save_debug_image("money_unreadable_%d.png" % n, self.screen.grab(rect), keep_prefix="money_unreadable_", keep=4)
-                    save_debug_image("money_unreadable_%d_full.png" % n, self.frame(), keep_prefix="money_unreadable_", keep=4)
-                except Exception:
-                    pass
             err = GameStateError("could not read the money counter (check the 'money' region with diagnose.py)")
             err.over = getattr(self, "last_over", None)      # (value, votes) of a stable reading above the ceiling, if any
             raise err
@@ -1710,7 +2077,18 @@ class Game:
         """A quick look at the cash counter. None if two readings do not agree. Nothing is written to disk."""
         # Two looks must agree. One look of '$186' beside the banana came back as 1867, and that single
         # vote became the bank the next upgrade was judged against.
-        return self._read_number("money", parse_int, tries=3, need=2, votes=money_votes)
+        closed = self._close_panel_for_cash()
+        if not closed:
+            log.warning("upgrade panel still open before the cash peek")
+        value = self._read_number("money", parse_int, tries=3, need=2, votes=money_votes)
+        if value is not None:
+            self.last_cash = int(value)
+            if getattr(self, "money_ocr", "ok") == "unreadable":
+                self.money_ocr = "ok"
+            return value
+        # A miss stays a miss. The round loop peeks about once a second, and a full crop recovery there
+        # stalls the field read for several seconds.
+        return None
 
     def peek_hud(self):
         """One quick look at cash, lives and the round. A miss is None; nothing is written to disk."""
@@ -2029,6 +2407,39 @@ class Game:
             self.click(pt[0], pt[1])
         self.sleep(0.8)
         return True
+
+    def open_pause(self):
+        """Open the pause menu with the settings gear. Does not click Restart."""
+        try:
+            if self.state() == "paused":
+                return True
+        except Exception:
+            pass
+        self.clear_placement()
+        self.ensure_closed()
+        seq = (self.cfg.get("reset") or {}).get("restart") or []
+        saved_gear = (int(seq[0]["x"]), int(seq[0]["y"])) if seq else None
+        seen = self.settings_at()
+        gear = seen or saved_gear
+        if gear is None:
+            log.warning("settings gear not seen and no saved gear click is recorded")
+            return False
+        if seen is None:
+            log.info("settings gear not seen - clicking the saved point (%s, %s)", gear[0], gear[1])
+        else:
+            log.info("settings gear at (%s, %s)", gear[0], gear[1])
+        with actions.doing("settings"):
+            self.click(gear[0], gear[1])
+        self.sleep(1.0)
+        deadline = time.time() + 2.5
+        while time.time() < deadline:
+            try:
+                if self.state() == "paused":
+                    return True
+            except Exception:
+                pass
+            self.sleep(0.25)
+        return False
 
     def restart_game(self):
         """Open the pause menu with the settings gear, then Restart, then the green confirm.

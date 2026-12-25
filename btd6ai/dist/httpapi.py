@@ -5,6 +5,7 @@ HTTP 429 waits for Retry-After. HTTP 401 is not retried for that one call.
 The session decides whether a 401 is a revoked token or a stale session.
 HTTP 403 means the host has not approved this trainer yet; the same identity is retried later.
 A rejected packet (400, 409, 422) stops retries for that call.
+POST /games/start treats 409 and 429 as a wait: the caller must not crash and must not mint a new game id.
 """
 import json
 import random
@@ -137,6 +138,10 @@ class Client:
                 retryable = False
             elif exc.code in (400, 409, 422):
                 self.invalid = True
+                retryable = False
+            if path.endswith("/games/start") and exc.code in (409, 429):
+                # A start that the server did not accept is a wait, not a crash and not a rejected packet.
+                self.invalid = False
                 retryable = False
             raise ApiError(exc.code, parsed, retryable, retry_after)
         except (urllib.error.URLError, TimeoutError, OSError) as exc:

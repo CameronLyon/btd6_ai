@@ -9,11 +9,12 @@ window is open. Training runs on a background thread so the panel keeps drawing;
 network still gets the CPU. The window only reads a small status file. The saving-up note is in this window too;
 training does not open a second one.
 
-Six tabs:
+Seven tabs:
   Main         what this map's brain is doing, and the knobs (map, mode, default brain, exploration)
   Map          standalone: a still of the map and a sweep. Distributed: the server map, alignment, and assigned sweeps
   Algorithm    a web of the network: darker circles and wires are the nodes firing on this decision
   Server       the shared-brain link, this PC's device id, and the remote controls
+  Troubleshooting  where the trainer is reading the screen, last-game tower data, and warnings
   Terminal     the trainer's own log, with errors and warnings marked
   Discord bot  starts discord_bot.py and shows the prints from that process
 
@@ -288,6 +289,7 @@ class Panel(tk.Tk):
         self._brains = []
         self._brains_at = 0.0
         self._explore_seeded = False
+        self._trouble_opened = False
         self._log_path = None
         self._log_pos = 0
         self._log_lines = 0
@@ -363,18 +365,21 @@ class Panel(tk.Tk):
         self.maptab = tk.Frame(self.nb, bg=BG)
         self.algo = tk.Frame(self.nb, bg=BG)
         self.server = tk.Frame(self.nb, bg=BG)
+        self.trouble = tk.Frame(self.nb, bg=BG)
         self.term = tk.Frame(self.nb, bg=BG)
         self.discord = tk.Frame(self.nb, bg=BG)
         self.nb.add(self.main, text="  Main  ")
         self.nb.add(self.maptab, text="  Map  ")
         self.nb.add(self.algo, text="  Algorithm  ")
         self.nb.add(self.server, text="  Server  ")
+        self.nb.add(self.trouble, text="  Troubleshooting  ")
         self.nb.add(self.term, text="  Terminal  ")
         self.nb.add(self.discord, text="  Discord bot  ")
         self._build_main()
         self._build_map()
         self._build_algo()
         self._build_server()
+        self._build_trouble()
         self._build_term()
         self._build_discord()
         self._bind_dark_dropdowns()
@@ -1218,6 +1223,117 @@ class Panel(tk.Tk):
         self.canvas.bind("<Configure>", self._on_canvas)
         self.learned = self._block(self.algo, "What it has learned", height=8)
 
+    def _build_trouble(self):
+        self._trouble_photo = None
+        self._trouble_stamp = None
+        self._trouble_opened = False
+        head = tk.Frame(self.trouble, bg=BG)
+        head.pack(fill="x", padx=12, pady=(10, 4))
+        tk.Label(head, text="Troubleshooting", bg=BG, fg=TEXT, font=("Segoe UI", 16, "bold")).pack(side="left")
+        tk.Label(head, text="Where the trainer is reading, what the last game sent, and what needs a person.",
+                 bg=BG, fg=MUTED, font=("Segoe UI", 9)).pack(side="left", padx=(12, 0))
+        body = tk.Frame(self.trouble, bg=BG)
+        body.pack(fill="both", expand=True, padx=8, pady=4)
+        left = tk.Frame(body, bg=BG)
+        left.pack(side="left", fill="both", expand=True)
+        self.trouble_pic = tk.Label(left, bg="#10131a", fg=MUTED, text="Waiting for a screenshot of the game field.")
+        self.trouble_pic.pack(fill="both", expand=True, padx=(4, 8), pady=4)
+        right = tk.Frame(body, bg=BG)
+        right.pack(side="right", fill="both", expand=True)
+        tk.Label(right, text="Read regions", bg=BG, fg=TEXT, font=("Segoe UI", 11, "bold")).pack(anchor="w")
+        self.trouble_legend = tk.Text(right, bg="#10131a", fg=TEXT, font=("Consolas", 9),
+                                      relief="flat", wrap="word", height=12, highlightthickness=0)
+        self.trouble_legend.pack(fill="both", expand=True, pady=(2, 8))
+        self.trouble_legend.configure(state="disabled")
+        tk.Label(right, text="Last finished game", bg=BG, fg=TEXT, font=("Segoe UI", 11, "bold")).pack(anchor="w")
+        self.trouble_towers = tk.Text(right, bg="#10131a", fg=TEXT, font=("Consolas", 9),
+                                      relief="flat", wrap="word", height=10, highlightthickness=0)
+        self.trouble_towers.pack(fill="both", expand=True, pady=(2, 8))
+        self.trouble_towers.configure(state="disabled")
+        tk.Label(self.trouble, text="Warnings", bg=BG, fg=TEXT, font=("Segoe UI", 11, "bold")).pack(anchor="w", padx=12)
+        self.trouble_warn = tk.Text(self.trouble, bg="#10131a", fg=WARN, font=("Consolas", 9),
+                                    relief="flat", wrap="word", height=7, highlightthickness=0)
+        self.trouble_warn.pack(fill="x", padx=12, pady=(2, 10))
+        self.trouble_warn.configure(state="disabled")
+        self.nb.bind("<<NotebookTabChanged>>", self._on_tab_changed, add="+")
+
+    def _on_tab_changed(self, _event=None):
+        if self.nb.select() == str(self.trouble):
+            self._trouble_opened = True
+            self._refresh_trouble(force_picture=True)
+
+    def _set_text(self, widget, text):
+        widget.configure(state="normal")
+        widget.delete("1.0", "end")
+        widget.insert("1.0", text)
+        widget.configure(state="disabled")
+
+    def _refresh_trouble(self, force_picture=False):
+        from btd6ai.troubleshoot import read_snapshot
+        data = read_snapshot(self.runs)
+        legend_lines = []
+        for row in data.get("legend") or []:
+            rect = row.get("rect") or []
+            value = row.get("value")
+            if value in (None, ""):
+                value = "unreadable" if row.get("color") == "red" else "—"
+            legend_lines.append("%s  %s  %s  %s" % (
+                row.get("color") or "", row.get("name") or "region", rect, value))
+        if not legend_lines:
+            legend_lines = ["No live read regions have been published yet."]
+        self._set_text(self.trouble_legend, "\n".join(legend_lines))
+        towers = data.get("tower_lines") or ["No game has finished since the panel started."]
+        self._set_text(self.trouble_towers, "\n".join(towers))
+        warnings = data.get("warnings") or []
+        self._set_text(self.trouble_warn, "\n".join(warnings) if warnings else "No warnings.")
+        if self.nb.select() != str(self.trouble) and not force_picture:
+            return
+        path = data.get("screenshot") or os.path.join(self.runs, "_ui", "troubleshoot.png")
+        stamp = None
+        try:
+            stamp = os.path.getmtime(path)
+        except OSError:
+            stamp = None
+        key = (stamp, self.trouble_pic.winfo_width(), self.trouble_pic.winfo_height(),
+               json.dumps(data.get("regions") or [], sort_keys=True))
+        if not force_picture and key == self._trouble_stamp and self._trouble_photo is not None:
+            return
+        self._paint_trouble_picture(path, data.get("regions") or [])
+        self._trouble_stamp = key
+
+    def _paint_trouble_picture(self, path, regions):
+        if not path or not os.path.isfile(path):
+            self.trouble_pic.configure(image="", text="Waiting for a screenshot of the game field.")
+            return
+        try:
+            from PIL import Image, ImageDraw, ImageTk
+            image = Image.open(path).convert("RGB")
+            draw = ImageDraw.Draw(image)
+            colors = {
+                "cash": (240, 220, 70),
+                "lives": (70, 220, 230),
+                "round": (240, 240, 240),
+                "pops": (240, 150, 50),
+                "panel": (220, 70, 200),
+                "review": (120, 220, 70),
+            }
+            for row in regions:
+                rect = row.get("rect") or []
+                if len(rect) != 4:
+                    continue
+                x, y, w, h = [int(v) for v in rect]
+                color = (220, 70, 70) if row.get("failed") else colors.get(row.get("kind"), (240, 240, 240))
+                draw.rectangle([x, y, x + w, y + h], outline=color, width=3)
+            avail_w = max(160, self.trouble_pic.winfo_width() - 8)
+            avail_h = max(120, self.trouble_pic.winfo_height() - 8)
+            image.thumbnail((avail_w, avail_h))
+            photo = ImageTk.PhotoImage(image)
+        except Exception as exc:
+            self.trouble_pic.configure(image="", text="Could not show the field (%s)." % exc)
+            return
+        self._trouble_photo = photo
+        self.trouble_pic.configure(image=photo, text="")
+
     def _build_term(self):
         bar = tk.Frame(self.term, bg=BG)
         bar.pack(fill="x", padx=8, pady=(6, 0))
@@ -1391,6 +1507,10 @@ class Panel(tk.Tk):
             self._drain_discord()
             if self.nb.select() == str(self.algo):
                 self._paint_net()
+            if self.nb.select() == str(self.trouble):
+                self._refresh_trouble()
+            elif self._trouble_opened:
+                self._refresh_trouble(force_picture=False)
             if self.nb.select() == str(self.maptab):
                 self._sync_map_mode()
                 if hasattr(self, "dist_on") and self.dist_on.get():

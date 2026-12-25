@@ -61,6 +61,21 @@ class RealEnv(BaseEnv):
         self._heat_prev = None      # (frame, time) of the previous look
         self._heat_saved = 0.0
         self._heat_err = False
+        self.opening_cash = None
+        self.money_ocr = "ok"
+        self.cash_unreadable = False
+        self.cash_recovery_failed = False
+        self.cash_crop_adjusted = False
+        self.cash_tried = ""
+        self.hud_round_failed = False
+        self.end_hud_round = None
+        self.pop_recovery = {}
+        self.pops_recovery_used = False
+        self.pops_expected = 0
+        self.pops_read = 0
+        self.pops_unknown = 0
+        self.last_game_towers = []
+        self.pop_crop_off_screen = False
 
     # ---- new game ------------------------------------------------------------------------
     def _test_game_begun(self, money, lives):
@@ -125,6 +140,11 @@ class RealEnv(BaseEnv):
         self._heat_prev = None
         self._pops_unreachable = {}
         self._cont_hud = int(self.cfg["game"].get("first_round", 1))    # the round the HUD showed last
+        self.opening_cash = None
+        self.hud_round_failed = False
+        self.end_hud_round = None
+        self.pop_recovery = {}
+        self.pops_recovery_used = False
         tried_menu = False
         test_restarts = 0                                # Test mode: restarts of a game that had already begun (at most 2 a call)
         for attempt in range(5):
@@ -156,6 +176,7 @@ class RealEnv(BaseEnv):
                             log.warning("restart did not go through: %s", e)
                         continue
                     self.start_money = int(money)
+                    self._note_opening_cash(money)
                     log.info("test mode: playing the game on screen ($%s, %s lives), not checking it against a mode",
                              money, lives)
                     self._remember_hud(money, lives)
@@ -174,6 +195,7 @@ class RealEnv(BaseEnv):
                     continue
                 if abs(money - self.start_money) <= 0.1 * self.start_money:
                     lives = g.read_lives(default=self.cfg["game"]["start_lives"])
+                    self._note_opening_cash(money)
                     self._remember_hud(money, lives)
                     self._maybe_fast_forward_mod()
                     return money, lives
@@ -222,7 +244,13 @@ class RealEnv(BaseEnv):
         overs = []
         for i in range(3):
             try:
-                val = g.read_money(ceiling=before + 300)
+                reader = getattr(g, "read_money", None)
+                if reader is None:
+                    raise GameStateError("could not read the money counter")
+                try:
+                    val = reader(ceiling=before + 300, allow_pause=(i == 2))
+                except TypeError:
+                    val = reader(ceiling=before + 300)
                 g.dump_money(str(val))
                 return val
             except GameStateError as e:
@@ -243,6 +271,10 @@ class RealEnv(BaseEnv):
                         log.warning("money counter unreadable after the click (bank was $%s, expected price $%s) - going on with "
                                     "an estimate of $%d if the screen confirms the purchase", before, expect_spend, est)
                         self.money_estimated = True
+                        self.money_ocr = "estimated"
+                        game = getattr(self, "game", None)
+                        if game is not None:
+                            game.money_ocr = "estimated"
                         return est
                     raise
                 g.sleep(0.7)
@@ -360,11 +392,34 @@ class RealEnv(BaseEnv):
         g.clear_placement()
         g.ensure_closed()
         dead = self.__dict__.setdefault("_pops_unreachable", {})
-        if self.rounds_done - dead.get(slot, -99) < 10:
+        end_review = bool(getattr(self, "_end_pops_read", False))
+        if not end_review and self.rounds_done - dead.get(slot, -99) < 10:
             return None                                       # no spot selected it a moment ago: do not waste 3 s again
+        recovery = "normal"
         if not self._select_tower(slot, wait=0.6):
-            dead[slot] = self.rounds_done
-            return None
+            if not end_review:
+                dead[slot] = self.rounds_done
+                return None
+            self.pops_recovery_used = True
+            recovery = "reopen"
+            g.ensure_closed()
+            if not self._select_tower(slot, wait=1.0):
+                dead[slot] = self.rounds_done
+                self.pop_recovery[int(slot)] = "select failed"
+                return None
+        wait_panel = getattr(g, "wait_panel", None)
+        if wait_panel is not None:
+            side = wait_panel(1.0)
+        else:
+            side = g.panel_open() if hasattr(g, "panel_open") else True
+        if end_review and not side:
+            self.pops_recovery_used = True
+            recovery = "reopen"
+            g.sleep(0.4)
+            side = wait_panel(1.2) if wait_panel is not None else None
+            if not side:
+                self.pop_recovery[int(slot)] = "panel did not open"
+                return None
         g.sleep(0.45)
         dbg = None
         if getattr(self, "_debug_pops", 0) > 0:          # keep screenshots of the first few readings for checking
@@ -375,7 +430,28 @@ class RealEnv(BaseEnv):
             tw = next((w for w in self.model.towers if w.slot == slot), None)
             tower = self.model.name(tw.t) if tw is not None else None
             pops = g.read_pops(debug_dir=dbg, tower=tower)
+            if pops is None and end_review:
+                self.pops_recovery_used = True
+                recovery = "other side / wider crop"
+                other = None
+                panel = getattr(g, "panel_open", None)
+                if panel is not None:
+                    other = panel()
+                if other is None:
+                    g.ensure_closed()
+                    self._select_tower(slot, wait=1.0)
+                    if wait_panel is not None:
+                        wait_panel(1.0)
+                pops = g.read_pops(debug_dir=dbg or "debug", tower=tower)
             self._check_targeting(slot)
+            if pops is None:
+                self.pop_recovery[int(slot)] = "unknown"
+                try:
+                    save_debug_image("pops_unreadable_slot%d.png" % slot, g.frame(), keep_prefix="pops_unreadable_", keep=4)
+                except Exception:
+                    pass
+            else:
+                self.pop_recovery[int(slot)] = recovery
             return pops
         finally:
             g.deselect()
@@ -523,14 +599,22 @@ class RealEnv(BaseEnv):
             self._review_seen = True
             self._debug_pops = 2
         shots = [("before", g.frame())]
-        for pt in [rv["open"]] + ([rv["open_alt"]] if rv.get("open_alt") else []):
-            with actions.doing("review map"):
-                g.click_checked(*pt)
-            g.sleep(rv.get("wait", 2.0))
-            if g.state() != "defeat":       # the map view is up (the Review Map button moves with the layout)
+        opened = False
+        clicks = [rv["open"]] + ([rv["open_alt"]] if rv.get("open_alt") else [])
+        for attempt in range(2):
+            for pt in clicks:
+                with actions.doing("review map"):
+                    g.click_checked(*pt)
+                g.sleep(rv.get("wait", 2.0))
+                if g.state() != "defeat":       # the map view is up (the Review Map button moves with the layout)
+                    opened = True
+                    break
+                shots.append(("after_click_%d_%d_%d" % (attempt, pt[0], pt[1]), g.frame()))
+            if opened:
                 break
-            shots.append(("after_click_%d_%d" % tuple(pt), g.frame()))
-        else:
+            self.pops_recovery_used = True
+            log.warning("Review Map did not open on attempt %d - retrying the open and open_alt clicks", attempt + 1)
+        if not opened:
             log.warning("Review Map did not open - skipping the final pop check")
             # Keep what the Defeat screen looked like (first 4 misses only) so the button positions can be checked.
             n = getattr(self, "_review_miss_snaps", 0)
@@ -540,6 +624,7 @@ class RealEnv(BaseEnv):
                     if fr is not None:
                         save_debug_image("review_miss_%d_%s.png" % (n, tag), fr, keep_prefix="review_miss_", keep=2)
                 log.info("saved the Defeat screen to debug/review_miss_%d_*.png", n)
+            self._note_end_hud_round()
             return
         if first:
             save_debug_image("review_open.png", g.frame())
@@ -548,17 +633,45 @@ class RealEnv(BaseEnv):
             self.sample_pops()
         finally:
             self._click_review_continue(rv)
+            self._note_end_hud_round()
 
     def _read_victory_pops(self):
-        """Read pops on a win if a tower panel can still open. Stop after one failed select."""
+        """Read pops on a win if the board is visible. Do not keep clicking a tower hidden by the Victory card."""
         if not self.model.towers:
+            self._note_end_hud_round()
             return
         slot = self.model.towers[0].slot
         if not self._select_tower(slot, wait=0.6):
-            log.warning("Victory card is up, so the final pop counters were not read")
+            log.warning("Victory card still covers the board, so the final pop counters stay unknown")
+            self._note_end_hud_round()
             return
         self.game.deselect()
         self.sample_pops()
+        self._note_end_hud_round()
+
+    def _note_end_hud_round(self):
+        """HUD round at the end of the game. Do not guess completed+6 unless the live read agrees."""
+        try:
+            pair = self.game.read_round_range()
+        except Exception:
+            pair = None
+        if pair:
+            self.hud_round, self.hud_last = int(pair[0]), int(pair[1])
+            self.end_hud_round = int(pair[0])
+            self.hud_round_failed = False
+            return
+        try:
+            rnd = self.game.read_round()
+        except Exception:
+            rnd = None
+        if rnd is not None:
+            self.hud_round = int(rnd)
+            self.end_hud_round = int(rnd)
+            self.hud_round_failed = False
+            return
+        self.end_hud_round = None
+        self.hud_round_failed = True
+        log.warning("end-of-game HUD round read failed")
 
     def _click_review_continue(self, rv):
         g = self.game
@@ -579,10 +692,31 @@ class RealEnv(BaseEnv):
         if g.wait_state(("defeat",), timeout=6) != "defeat":
             raise GameStateError("could not get back to the Defeat screen after the Review Map pop check")
 
+    def _note_opening_cash(self, money):
+        """Keep the first successful cash integer of the game. Prefer the pre-spend opening read."""
+        if self.opening_cash is not None:
+            return
+        try:
+            self.opening_cash = int(money)
+        except (TypeError, ValueError):
+            self.opening_cash = None
+
+    def _note_cash_state(self):
+        game = getattr(self, "game", None)
+        if game is None:
+            return
+        self.money_ocr = str(getattr(game, "money_ocr", self.money_ocr) or self.money_ocr)
+        self.cash_unreadable = bool(getattr(game, "cash_unreadable", False))
+        self.cash_recovery_failed = bool(getattr(game, "cash_recovery_failed", False))
+        self.cash_crop_adjusted = bool(getattr(game, "cash_crop_adjusted", False))
+        self.cash_tried = str(getattr(game, "cash_tried", "") or "")
+
     def _remember_hud(self, money, lives):
         """Remember the numbers on the game's own counters, for the panel."""
         self.hud_money = int(money)
         self.hud_lives = int(lives)
+        self._note_opening_cash(money)
+        self._note_cash_state()
         try:
             pair = self.game.read_round_range()
         except (GameStateError, AttributeError):
@@ -645,7 +779,13 @@ class RealEnv(BaseEnv):
         closer = getattr(getattr(self, "game", None), "ensure_closed", None)
         if closer is not None:
             closer()
+        recover = getattr(getattr(self, "game", None), "recover_cash", None)
         a = self._peek_cash()
+        if a is None and recover is not None:
+            try:
+                a = recover(required=False, recent=old)
+            except Exception:
+                a = None
         if a is None or not (0 <= int(a) <= 500000):
             return self.money
         a = int(a)
@@ -1559,10 +1699,19 @@ class RealEnv(BaseEnv):
         round - and read the counter again when the round is over. Only a counter that stays unreadable for a few rounds in a
         row is a real problem."""
         try:
+            closer = getattr(self.game, "ensure_closed", None)
+            if closer is not None:
+                closer()
             val = self.game.read_money()
             self._blind_rounds = 0
+            note = getattr(self, "_note_cash_state", None)
+            if note is not None:
+                note()
             return val
         except GameStateError:
+            note = getattr(self, "_note_cash_state", None)
+            if note is not None:
+                note()
             self._blind_rounds = getattr(self, "_blind_rounds", 0) + 1
             if self._blind_rounds > self.BLIND_ROUNDS_MAX:
                 raise

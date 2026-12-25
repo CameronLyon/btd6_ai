@@ -1925,6 +1925,52 @@ def test_reward_only_profiles():
                 body["map_id"], body["map_revision"], body["mode"], body["hero"], body["towers"],
                 body["slots"], body["gamma"], body["n_step"])
             check(local == published.get("fingerprint"), "legacy fingerprint differs from the server profile")
+        elif int(body.get("obs_dim") or 0) == 1144:
+            check(body.get("obs_schema") == V2_PROFILE["obs_schema"], body.get("obs_schema"))
+            check(int(body.get("board_slots") or 0) == 64, body.get("board_slots"))
+            local = fingerprint(
+                body["map_id"], body["map_revision"], body["mode"], body["hero"], body["towers"],
+                body["slots"], body["gamma"], body["n_step"], V2_PROFILE)
+            check(local == published.get("fingerprint"), "v2 fingerprint differs from the server profile")
+
+
+def test_start_lock_and_heartbeat_health():
+    import types
+    server = MockServer("127.0.0.1", 0).start()
+    root = tempfile.mkdtemp(prefix="btd6dist-start-")
+    session = None
+    try:
+        cfg = contract_cfg(server.url())
+        geo = geometry()
+        brain_path = os.path.join(root, "published.npz")
+        model, _server_agent, blob = make_brain(cfg, brain_path)
+        publish(server, cfg, geo, blob, version=1)
+        session = new_session(server, root, cfg)
+        session.bootstrap()
+        env = Tiny(model)
+        env.rounds_done = 3
+        env.hud_round = 9
+        env.game = types.SimpleNamespace(money_ocr="ok", screen=types.SimpleNamespace(w=1920, h=1080))
+        agent = DQNAgent(model.obs_dim, model.n_actions, cfg["agent"], np.random.default_rng(3))
+        check(session.attach(agent, env), session.block_reason)
+        check(session.begin_game(env, agent), session.block_reason)
+        first = session.game_id
+        session.send_heartbeat()
+        beat = (server.store.heartbeats.get(session.identity["device_id"]) or {}).get("body") or {}
+        check(beat.get("screen_width") and beat.get("screen_height"), beat)
+        check(beat.get("dpi"), beat)
+        check(beat.get("money_ocr") in ("ok", "unreadable", "recovered", "estimated"), beat)
+        check(beat.get("completed_rounds") == 3, beat)
+        check(beat.get("hud_round") == 9, beat)
+        session.in_game = False
+        session.start_accepted = True
+        session.game_id = first
+        check(session.begin_game(env, agent) is False, "second start minted a new game while the first was open")
+        check(session.game_id in ("", first), session.game_id)
+    finally:
+        if session is not None:
+            session.close()
+        server.stop()
 
 
 def main():
@@ -1941,6 +1987,7 @@ def main():
     test_lattice_exclusions()
     test_calibration_repair()
     test_reward_only_profiles()
+    test_start_lock_and_heartbeat_health()
     test_real_server_loopback()
     print("distributed acceptance checks passed")
 

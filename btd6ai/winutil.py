@@ -459,3 +459,49 @@ def other_monitor_area(titles=("bloonstd6", "bloons td 6")):
         return None
     m = others[0]
     return (m["left"], m["top"], m["right"], m["bottom"])
+
+
+def game_client_size():
+    """Live BTD6 client size in pixels after DPI awareness, or None when the window is missing."""
+    if not IS_WINDOWS:
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+        hwnd = (btd6_windows() or {}).get("game")
+        if not hwnd:
+            return None
+        rc = wintypes.RECT()
+        if not ctypes.windll.user32.GetClientRect(hwnd, ctypes.byref(rc)):
+            return None
+        w = int(rc.right - rc.left)
+        h = int(rc.bottom - rc.top)
+        if w <= 0 or h <= 0:
+            return None
+        return w, h
+    except Exception:
+        return None
+
+
+def display_dpi(hwnd=None):
+    """Windows display scale as an integer. 96 is 100 percent, 144 is 150 percent."""
+    if not IS_WINDOWS:
+        return 96
+    try:
+        import ctypes
+        user = ctypes.windll.user32
+        if hwnd is None:
+            hwnd = (btd6_windows() or {}).get("game")
+        dpi = 0
+        if hwnd:
+            try:
+                dpi = int(user.GetDpiForWindow(hwnd) or 0)
+            except Exception:
+                dpi = 0
+        if dpi <= 0:
+            dpi = int(user.GetDpiForSystem() or 0)
+        if dpi <= 0:
+            return 96
+        return dpi
+    except Exception:
+        return 96

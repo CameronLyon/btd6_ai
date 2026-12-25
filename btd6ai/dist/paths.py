@@ -49,3 +49,7 @@ def inbox_dir(runs):
 
 def launch_mode_path(runs):
     return os.path.join(runs, "_ui", "launch_mode.json")
+
+
+def open_start_path(runs):
+    return os.path.join(root(runs), "open_start.json")
