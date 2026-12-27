@@ -74,6 +74,11 @@ class BaseEnv:
         self.model.begin_game()
         self.stats = {"place_ok": 0, "place_fail": 0, "upg_ok": 0, "upg_fail": 0, "merge_ok": 0, "merge_fail": 0}
         self.step_no = 0                 # env steps taken this game (one per stored transition)
+        self.pops_expected = 0
+        self.pops_read = 0
+        self.pops_unknown = 0
+        self.pop_recovery = {}
+        self.pops_recovery_used = False
         self.hero_done = False
         self.hero_tries = 0
         self._hero_floor = 0

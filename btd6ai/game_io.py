@@ -19,7 +19,7 @@ import numpy as np
 
 from . import actions
 from .envbase import GameStateError, UserStop
-from .hudmap import adapt_cfg_to_screen, screen_scale
+from .hudmap import adapt_cfg_to_screen, aspect_bucket, screen_scale
 
 log = logging.getLogger("game")
 
@@ -179,6 +179,54 @@ def money_votes(text):
     if len(digits) >= 5 and digits[-4] == "1":
         return [(int(digits[:-4] + digits[-3:]), 1)]
     return [(int(digits), 1)]
+
+
+# Digits-only cash crop. At 1920x1080 the tested left edge is x=364; the calibrated box starts at 348.
+# This 2880x1800 PC keeps a thin leading 1 at x=576. Other sizes scale with the live screen.
+_MONEY_DIGITS_X = {
+    "16:9": (1920, 364),
+    "16:10": (2880, 576),
+    "4:3": (1920, 364),
+}
+LARGE_CASH_RISE = 50000
+
+
+def leading_dollar_suspect(old, new):
+    """True when `new` looks like `old` with a misread '$' kept as a leading digit.
+
+    5133 -> 85133 keeps the old digits at the end. 5133 -> 8133 keeps the length and changes only
+    the first digit. Either reading is treated as suspect until a digits-only crop agrees.
+    """
+    try:
+        before, after = str(int(old)), str(int(new))
+        old_n = int(old)
+    except (TypeError, ValueError):
+        return False
+    if old_n <= 0 or not before or not after:
+        return False
+    # The '$' is one glyph, so a misread adds one leading digit: 5133 -> 85133, 67 -> 567.
+    # A longer jump such as 8 -> 228 is a real correction, not that glyph.
+    if len(after) == len(before) + 1 and after.endswith(before):
+        return True
+    if len(after) == len(before) and after[1:] == before[1:] and after[0] != before[0]:
+        return True
+    return False
+
+
+def large_cash_rise(old, new):
+    """True when cash jumped by more than the recorder's impossible-balance step."""
+    try:
+        return int(new) > int(old) + LARGE_CASH_RISE
+    except (TypeError, ValueError):
+        return False
+
+
+def cash_reads_agree(a, b):
+    try:
+        a, b = int(a), int(b)
+    except (TypeError, ValueError):
+        return False
+    return abs(a - b) <= max(20, int(0.05 * max(abs(a), abs(b), 1)))
 
 
 def parse_round(text, max_round):
@@ -1385,17 +1433,20 @@ class Game:
         return os.path.join("debug", name)
 
     def _load_runtime_crops(self):
-        """Keep a widened cash or pop crop from a previous successful recovery on this PC."""
+        """Keep a widened pop crop from a previous recovery. A saved cash crop is ignored.
+
+        A wider cash box gives the '$' more room, and OCR then reads that '$' as a leading digit.
+        """
         money_path = self._runtime_crop_path("cash_crop.json")
         try:
-            with open(money_path, encoding="utf-8") as fh:
-                saved = json.load(fh)
-            rect = saved.get("money") if isinstance(saved, dict) else None
-            if isinstance(rect, list) and len(rect) == 4:
-                self.cfg.setdefault("regions", {})["money"] = [int(v) for v in rect]
-                self.cash_crop_adjusted = True
-        except (OSError, ValueError, TypeError):
+            if os.path.isfile(money_path):
+                os.remove(money_path)
+        except OSError:
             pass
+        self.cash_crop_adjusted = False
+        orig = getattr(self, "_money_crop_orig", None)
+        if orig:
+            self.cfg.setdefault("regions", {})["money"] = list(orig)
         pop_path = self._runtime_crop_path("pop_crop.json")
         try:
             with open(pop_path, encoding="utf-8") as fh:
@@ -1432,13 +1483,71 @@ class Game:
                 if key in self._pop_crop_orig:
                     pops[key] = self._pop_crop_orig[key]
 
-    def _read_number(self, region_name, parser, tries=4, need=2, ceiling=None, votes=None, rect=None):
+    def _money_fallback_rect(self):
+        """The calibrated cash box, including the '$'. Used when the digits-only crop reads nothing."""
+        orig = getattr(self, "_money_crop_orig", None)
+        if orig and len(orig) == 4:
+            return [int(v) for v in orig]
+        rect = (self.cfg.get("regions") or {}).get("money")
+        if rect and len(rect) == 4:
+            return [int(v) for v in rect]
+        return None
+
+    def _money_screen_size(self):
+        screen = getattr(self, "screen", None)
+        sw = int(getattr(screen, "w", 0) or 0)
+        sh = int(getattr(screen, "h", 0) or 0)
+        if sw <= 0 or sh <= 0:
+            pair = (getattr(self, "cfg", {}) or {}).get("screen") or {}
+            sw = int(pair.get("w") or sw or 0)
+            sh = int(pair.get("h") or sh or 0)
+        return sw, sh
+
+    def _money_digits_rect(self):
+        """Cash box that starts just after the '$'. y, width and height stay as calibrated."""
+        fallback = self._money_fallback_rect()
+        if not fallback:
+            return None
+        x, y, w, h = fallback
+        sw, sh = self._money_screen_size()
+        digits_x = x
+        if sw > 0 and sh > 0:
+            ref = _MONEY_DIGITS_X.get(aspect_bucket(sw, sh))
+            if ref:
+                digits_x = int(round(ref[1] * sw / float(ref[0])))
+        # A left edge before the calibrated box would give the '$' more room, not less.
+        if digits_x < x:
+            digits_x = x
+        if w > 8 and digits_x >= x + w - 8:
+            digits_x = x
+        return [digits_x, y, w, h]
+
+    def _read_number(self, region_name, parser, tries=4, need=2, ceiling=None, votes=None, rect=None,
+                     left_ext=True):
         """OCR a HUD number. Each screen capture is read through several image variants; the value
         wins once at least `need` readings agree and it leads the runner-up. None if it never settles."""
         if rect is None:
             rect = self.cfg["regions"].get(region_name)
         if rect is None:
             return None
+        if region_name == "money" and rect is not None and not getattr(self, "_money_crop_pass", False):
+            digits = self._money_digits_rect()
+            fallback = self._money_fallback_rect()
+            # Default cash reads start after the '$'. An explicit recovery rect is left as the caller set it.
+            caller_rect = rect
+            default = (self.cfg.get("regions") or {}).get("money")
+            is_default = default is not None and list(caller_rect) == list(default)
+            if is_default and digits and fallback and list(digits) != list(fallback):
+                self._money_crop_pass = True
+                try:
+                    value = self._read_number(region_name, parser, tries=tries, need=need, ceiling=ceiling,
+                                              votes=votes, rect=digits, left_ext=False)
+                    if value is not None:
+                        return value
+                    return self._read_number(region_name, parser, tries=tries, need=need, ceiling=ceiling,
+                                             votes=votes, rect=fallback, left_ext=True)
+                finally:
+                    self._money_crop_pass = False
         if region_name == "money":      # digits only (no $ sign); widen so 4-5 digit amounts aren't clipped
             rect = [rect[0], rect[1], min(rect[2] + _live_px(self.cfg, 120, "x"), self.screen.w - rect[0]), rect[3]]
         elif region_name == "round":
@@ -1461,7 +1570,12 @@ class Game:
         # counter' six times and the trainer quit); with the whole '$' it reads '1' on the fixed-threshold look and '0' on Otsu,
         # and the dead-heat rule below settles it for the fixed-threshold '1'.
         if region_name == "money":
-            plan = [(True, tries, 0), (False, 2, 0), (True, 3, _live_px(self.cfg, self.MONEY_LEFT_EXT, "x"))]
+            # The left extension puts the whole '$' back in the crop. That is the fallback for a lone '$1',
+            # not the digits-only read.
+            extra = _live_px(self.cfg, self.MONEY_LEFT_EXT, "x") if left_ext else 0
+            plan = [(True, tries, 0), (False, 2, 0)]
+            if extra:
+                plan.append((True, 3, extra))
         elif region_name == "lives":
             plan = [(True, tries, 0)]
         else:
@@ -1889,18 +2003,32 @@ class Game:
             self.last_over = kept_over
         return value
 
+    def read_cash_digits(self, tries=3, ceiling=None):
+        """A fresh cash read from the digits-only crop. Used to confirm a suspect jump."""
+        rect = self._money_digits_rect()
+        if rect is None:
+            return None
+        return self._read_number("money", parse_int, tries=tries, need=2, ceiling=ceiling,
+                                 votes=money_votes, rect=rect, left_ext=False)
+
     def _stable_over_ceiling(self):
         over = getattr(self, "last_over", None)
         return bool(over and over[0] is not None and int(over[1] or 0) >= 2)
 
     def _accept_cash(self, value, recovered=False, tried=""):
+        trusted = self._confirm_cash_value(value)
+        if trusted is None:
+            trusted = value
+        if int(trusted) != int(value):
+            recovered = False
+            tried = ""
         self.money_ocr = "recovered" if recovered else "ok"
         self.cash_unreadable = False
         self.cash_recovery_failed = False
-        self.last_cash = int(value)
+        self.last_cash = int(trusted)
         self.cash_tried = tried if recovered else ""
         self._pause_cash_used = False
-        return int(value)
+        return int(trusted)
 
     def _try_cash_crops(self, ceiling=None, recent=None, keep_adjusted=True):
         """Close the panel, read the normal crop, then try a wider crop. Restore the original if the wider crop fails."""
@@ -1923,10 +2051,9 @@ class Game:
                 break
         if kept is not None:
             rect, got = kept
-            if keep_adjusted:
-                self.cfg.setdefault("regions", {})["money"] = list(rect)
-                self.cash_crop_adjusted = True
-                self._save_runtime_crop("cash_crop.json", {"money": list(rect)})
+            # A wider crop can recover one failed read. It is not kept: the extra left edge gives the '$'
+            # more room, and a saved box would be reused on every later start.
+            self._restore_money_crop()
             log.info("cash recovered with an adjusted crop: $%d", got)
             return got, True
         self._restore_money_crop()
@@ -2073,6 +2200,30 @@ class Game:
             return (int(m.group(1)), int(m.group(2))) if m else None
         return self._read_number("round", parse, tries=4)
 
+    def _cash_needs_confirm(self, value, recent=None):
+        if recent is None:
+            recent = getattr(self, "last_cash", None)
+        if recent is None or value is None:
+            return False
+        return leading_dollar_suspect(recent, value) or large_cash_rise(recent, value)
+
+    def _confirm_cash_value(self, value, recent=None):
+        """Keep `value` only when a new digits-only screenshot agrees. Otherwise keep the last trusted cash."""
+        if recent is None:
+            recent = getattr(self, "last_cash", None)
+        if not self._cash_needs_confirm(value, recent):
+            return value
+        confirm = None
+        try:
+            confirm = self.read_cash_digits()
+        except Exception:
+            confirm = None
+        if confirm is not None and cash_reads_agree(confirm, value):
+            return int(value)
+        log.info("cash look $%s was not confirmed by a digits-only read (%s) - keeping $%s",
+                 value, confirm, recent)
+        return None if recent is None else int(recent)
+
     def peek_money(self):
         """A quick look at the cash counter. None if two readings do not agree. Nothing is written to disk."""
         # Two looks must agree. One look of '$186' beside the banana came back as 1867, and that single
@@ -2082,10 +2233,16 @@ class Game:
             log.warning("upgrade panel still open before the cash peek")
         value = self._read_number("money", parse_int, tries=3, need=2, votes=money_votes)
         if value is not None:
-            self.last_cash = int(value)
+            trusted = self._confirm_cash_value(value)
+            if trusted is None:
+                return None
+            # A rejected jump keeps the last trusted figure. Do not store the unconfirmed look.
+            if int(trusted) != int(value):
+                return int(trusted)
+            self.last_cash = int(trusted)
             if getattr(self, "money_ocr", "ok") == "unreadable":
                 self.money_ocr = "ok"
-            return value
+            return int(trusted)
         # A miss stays a miss. The round loop peeks about once a second, and a full crop recovery there
         # stalls the field read for several seconds.
         return None

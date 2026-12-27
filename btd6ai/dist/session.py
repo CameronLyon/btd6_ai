@@ -1703,12 +1703,15 @@ class DistSession:
                     "pop_recovery": step}
                 recorder.pops.append(row)
                 tower_rows.append(row)
-        self.last_game_towers = tower_rows
-        self.pops_uploaded = len(tower_rows)
-        try:
-            env.last_game_towers = tower_rows
-        except Exception:
-            pass
+        # An abort before any tower is placed is not a new finished game for the troubleshooting tab.
+        keep_previous = (not tower_rows) and outcome not in ("victory", "defeat")
+        if not keep_previous:
+            self.last_game_towers = tower_rows
+            self.pops_uploaded = len(tower_rows)
+            try:
+                env.last_game_towers = tower_rows
+            except Exception:
+                pass
         try:
             after = snapshot_knowledge(env.model.k)
         except Exception:
@@ -1772,15 +1775,10 @@ class DistSession:
             getattr(game, "cash_recovery_failed", False) or getattr(env, "cash_recovery_failed", False))
         diagnostics["cash_crop_adjusted"] = bool(
             getattr(game, "cash_crop_adjusted", False) or getattr(env, "cash_crop_adjusted", False))
-        expected = getattr(env, "pops_expected", None)
-        if expected is None:
-            expected = sum(1 for row in tower_rows if row.get("counter_kind") != "none")
-        read_n = getattr(env, "pops_read", None)
-        unknown_n = getattr(env, "pops_unknown", None)
-        if read_n is None:
-            read_n = sum(1 for row in tower_rows if row.get("pops") is not None)
-        if unknown_n is None:
-            unknown_n = sum(1 for row in tower_rows if row.get("counter_kind") != "none" and row.get("pops") is None)
+        expected = sum(1 for row in tower_rows if row.get("counter_kind") != "none")
+        read_n = sum(1 for row in tower_rows if row.get("pops") is not None)
+        unknown_n = sum(1 for row in tower_rows if row.get("counter_kind") != "none" and row.get("pops") is None)
+        diagnostics["placed_towers"] = len(tower_rows)
         diagnostics["pops_expected"] = int(expected or 0)
         diagnostics["pops_read"] = int(read_n or 0)
         diagnostics["pops_unknown"] = int(unknown_n or 0)
@@ -1843,7 +1841,10 @@ class DistSession:
         self.publish_status()
         try:
             from btd6ai import troubleshoot
-            troubleshoot.collect(self.runs, env=env, session=self)
+            extra = {"game_finished": True}
+            if keep_previous:
+                extra = {"kept_previous_game": True}
+            troubleshoot.collect(self.runs, env=env, session=self, extra=extra)
         except Exception:
             pass
         return digest
@@ -2022,6 +2023,14 @@ class DistSession:
     def poll(self, env, agent):
         self.env = env
         self.pump(env, agent)
+        now = time.time()
+        if now - float(getattr(self, "_trouble_at", 0.0) or 0.0) >= 0.4:
+            self._trouble_at = now
+            try:
+                from btd6ai import troubleshoot
+                troubleshoot.collect(self.runs, env=self.env, session=self)
+            except Exception:
+                pass
         self._live_alignment(env)
         self.enforce_hold(env)
         if self.sync_requested and not self.in_game:

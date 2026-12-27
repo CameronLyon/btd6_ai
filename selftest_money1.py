@@ -23,7 +23,9 @@ def check(name, ok, extra=""):
 
 class Screen:
     def __init__(self, frame): self.frame, self.h, self.w = frame, frame.shape[0], frame.shape[1]
-    def grab(self, rect):
+    def grab(self, rect=None):
+        if rect is None:
+            return self.frame.copy()
         x, y, w, h = [int(v) for v in rect]
         return self.frame[y:y + h, x:x + w].copy()
 
@@ -45,14 +47,25 @@ def reading_test():
     crop = cv2.imread(os.path.join(ROOT, "btd6ai", "testdata", "money_lone1.png"))
     frame = np.zeros((1080, 1920, 3), np.uint8)
     frame[0:crop.shape[0], 300:300 + crop.shape[1]] = crop          # the real counter, at its real place
-    g = types.SimpleNamespace(cfg={"regions": {"money": [366, 22, 99, 40]}}, screen=Screen(frame), ocr=ocr,
-                              sleep=lambda s: None, MONEY_LEFT_EXT=G.Game.MONEY_LEFT_EXT, last_over=None)
-    g._read_number = lambda *a, **k: G.Game._read_number(g, *a, **k)
+    g = G.Game.__new__(G.Game)
+    g.cfg = {"regions": {"money": [366, 22, 99, 40]}, "screen": {"w": 1920, "h": 1080}}
+    g.screen = Screen(frame)
+    g.screen.w, g.screen.h = 1920, 1080
+    g.ocr = ocr
+    g.sleep = lambda s: None
+    g.MONEY_LEFT_EXT = G.Game.MONEY_LEFT_EXT
+    g.last_over = None
+    g.last_cash = None
+    g._rejected = 99
+    g._money_crop_orig = [366, 22, 99, 40]
+    g.panel_open = lambda: None
+    g.ensure_closed = lambda: None
     try:
         v = G.Game.read_money(g)
     except GameStateError as e:
         v = "error: %s" % e
     check("a lone '$1' (real frame from the failed run) reads as 1 (%s backend)" % ocr.backend, v == 1, str(v))
+    check("a lone '$1' still reads as 1 through the fallback crop", v == 1, str(v))
 
 
 class FakeGame:

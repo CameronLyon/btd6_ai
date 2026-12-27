@@ -1230,7 +1230,7 @@ class Panel(tk.Tk):
         head = tk.Frame(self.trouble, bg=BG)
         head.pack(fill="x", padx=12, pady=(10, 4))
         tk.Label(head, text="Troubleshooting", bg=BG, fg=TEXT, font=("Segoe UI", 16, "bold")).pack(side="left")
-        tk.Label(head, text="Where the trainer is reading, what the last game sent, and what needs a person.",
+        tk.Label(head, text="Where the trainer is reading, the towers from the last game, and that game's warnings.",
                  bg=BG, fg=MUTED, font=("Segoe UI", 9)).pack(side="left", padx=(12, 0))
         body = tk.Frame(self.trouble, bg=BG)
         body.pack(fill="both", expand=True, padx=8, pady=4)
@@ -1250,9 +1250,9 @@ class Panel(tk.Tk):
                                       relief="flat", wrap="word", height=10, highlightthickness=0)
         self.trouble_towers.pack(fill="both", expand=True, pady=(2, 8))
         self.trouble_towers.configure(state="disabled")
-        tk.Label(self.trouble, text="Warnings", bg=BG, fg=TEXT, font=("Segoe UI", 11, "bold")).pack(anchor="w", padx=12)
+        tk.Label(self.trouble, text="Last game warnings", bg=BG, fg=TEXT, font=("Segoe UI", 11, "bold")).pack(anchor="w", padx=12)
         self.trouble_warn = tk.Text(self.trouble, bg="#10131a", fg=WARN, font=("Consolas", 9),
-                                    relief="flat", wrap="word", height=7, highlightthickness=0)
+                                    relief="flat", wrap="word", height=12, highlightthickness=0)
         self.trouble_warn.pack(fill="x", padx=12, pady=(2, 10))
         self.trouble_warn.configure(state="disabled")
         self.nb.bind("<<NotebookTabChanged>>", self._on_tab_changed, add="+")
@@ -1269,7 +1269,14 @@ class Panel(tk.Tk):
         widget.configure(state="disabled")
 
     def _refresh_trouble(self, force_picture=False):
-        from btd6ai.troubleshoot import read_snapshot
+        from btd6ai.troubleshoot import collect, read_snapshot
+        if not self.running():
+            try:
+                from btd6ai.config import load_config
+                cfg = load_config(os.path.join(ROOT, "config.json"))
+                collect(self.runs, extra={"cfg": cfg})
+            except Exception:
+                pass
         data = read_snapshot(self.runs)
         legend_lines = []
         for row in data.get("legend") or []:
@@ -1284,8 +1291,8 @@ class Panel(tk.Tk):
         self._set_text(self.trouble_legend, "\n".join(legend_lines))
         towers = data.get("tower_lines") or ["No game has finished since the panel started."]
         self._set_text(self.trouble_towers, "\n".join(towers))
-        warnings = data.get("warnings") or []
-        self._set_text(self.trouble_warn, "\n".join(warnings) if warnings else "No warnings.")
+        warnings = data.get("warning_lines") or data.get("warnings") or []
+        self._set_text(self.trouble_warn, "\n".join(warnings) if warnings else "No warnings from the last game.")
         if self.nb.select() != str(self.trouble) and not force_picture:
             return
         path = data.get("screenshot") or os.path.join(self.runs, "_ui", "troubleshoot.png")
@@ -1295,7 +1302,9 @@ class Panel(tk.Tk):
         except OSError:
             stamp = None
         key = (stamp, self.trouble_pic.winfo_width(), self.trouble_pic.winfo_height(),
-               json.dumps(data.get("regions") or [], sort_keys=True))
+               json.dumps(data.get("regions") or [], sort_keys=True),
+               json.dumps(data.get("values") or {}, sort_keys=True),
+               json.dumps(data.get("legend") or [], sort_keys=True))
         if not force_picture and key == self._trouble_stamp and self._trouble_photo is not None:
             return
         self._paint_trouble_picture(path, data.get("regions") or [])

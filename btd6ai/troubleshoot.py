@@ -1,13 +1,15 @@
 """Troubleshooting snapshot for the desktop panel.
 
 The training process writes runs/_ui/troubleshoot.json and a field PNG. The panel only reads those files.
+Last-game towers and the warning log stay up after the trainer stops, and they clear when the next game finishes.
 """
+import copy
 import json
 import os
 import time
 
 from btd6ai import winutil
-from btd6ai.hudmap import screen_scale
+from btd6ai.hudmap import adapt_cfg_to_screen, screen_scale
 
 
 COLORS = {
@@ -19,6 +21,18 @@ COLORS = {
     "review": "lime",
     "failed": "red",
 }
+
+ERROR_MARKERS = (
+    "unreadable",
+    "not found",
+    "on hold",
+    "failed",
+    "missing",
+    "off the screen",
+    "gave up",
+)
+
+_SCREEN = None
 
 
 def ui_dir(runs):
@@ -194,9 +208,11 @@ def evaluate(state):
         pass
     if state.get("pop_review") and state.get("pop_crop_off_screen"):
         warnings.append("Pop crop for the open panel side is off the screen during pop review.")
-    expected = state.get("pops_expected")
+    expected = state.get("placed_towers")
+    if expected is None:
+        expected = state.get("pops_expected")
     uploaded = state.get("pops_uploaded")
-    if expected is not None and uploaded is not None and int(uploaded) < int(expected):
+    if expected is not None and uploaded is not None and int(expected) > 0 and int(uploaded) < int(expected):
         warnings.append(
             "Last finished game uploaded %s pop rows for %s placed towers. Every placed tower needs a row, even when the count is unknown."
             % (uploaded, expected))
@@ -221,8 +237,51 @@ def evaluate(state):
     return warnings
 
 
-def tower_lines(rows):
+def warning_level(text):
+    low = str(text or "").lower()
+    if any(marker in low for marker in ERROR_MARKERS):
+        return "error"
+    return "warning"
+
+
+def format_warning_log(rows):
+    lines = []
+    for row in rows or []:
+        if isinstance(row, str):
+            lines.append(row)
+            continue
+        stamp = row.get("clock") or row.get("at") or ""
+        level = row.get("level") or "warning"
+        text = row.get("text") or ""
+        lines.append("%s  %s  %s" % (stamp, level, text))
+    return lines
+
+
+def append_warning_log(log, active, texts, now=None):
+    """Stack new warnings and errors. The same line is logged again only after it has cleared."""
+    log = [dict(row) if isinstance(row, dict) else {"text": str(row), "level": "warning"} for row in (log or [])]
+    seen = set(active or [])
+    now = time.time() if now is None else float(now)
+    clock = time.strftime("%H:%M:%S", time.localtime(now))
+    stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now))
+    current = []
+    for text in texts or []:
+        text = str(text)
+        current.append(text)
+        if text not in seen:
+            log.append({
+                "at": stamp,
+                "clock": clock,
+                "level": warning_level(text),
+                "text": text,
+            })
+    return log, current
+
+
+def tower_lines(rows, finished=False):
     if not rows:
+        if finished:
+            return ["No towers were placed last game."]
         return ["No game has finished since the panel started."]
     lines = []
     for row in rows:
@@ -255,28 +314,162 @@ def tower_lines(rows):
     return lines
 
 
+def towers_from_env(env):
+    model = getattr(env, "model", None) if env is not None else None
+    if model is None:
+        return []
+    rows = []
+    recovery = getattr(env, "pop_recovery", None) or {}
+    round_now = getattr(env, "rounds_done", getattr(model, "round_now", 0))
+    for tw in getattr(model, "towers", []) or []:
+        try:
+            fact = model.tower_facts(tw, round_now)
+        except Exception:
+            continue
+        targeting = ""
+        try:
+            targeting = model.target_name(tw)
+        except Exception:
+            targeting = ""
+        seen = getattr(tw, "target_mismatch", None)
+        if isinstance(seen, dict) and seen.get("seen"):
+            targeting = str(seen.get("seen"))
+        slot = fact.get("slot")
+        try:
+            step = recovery.get(int(slot), "read" if fact.get("pops_known") else "unknown")
+        except (TypeError, ValueError):
+            step = "read" if fact.get("pops_known") else "unknown"
+        rows.append({
+            "tower": fact.get("tower"),
+            "slot": slot,
+            "pops": fact.get("pops"),
+            "counter_kind": fact.get("counter_kind") or "pops",
+            "total_spent": fact.get("total_spent"),
+            "placed_round": fact.get("placed_round"),
+            "rounds_owned": fact.get("rounds_owned"),
+            "tiers": fact.get("tiers") or [],
+            "targeting": targeting,
+            "pop_ok": bool(fact.get("pops_known") or fact.get("counter_kind") == "none"),
+            "pop_recovery": step,
+        })
+    return rows
+
+
+def _cfg_has_reads(cfg):
+    regions = (cfg or {}).get("regions") or {}
+    return bool(regions.get("money") or regions.get("lives") or regions.get("round") or (cfg or {}).get("pops"))
+
+
+def _live_cfg(env, game, session, extra, live_w, live_h):
+    cfg = getattr(env, "cfg", None) or getattr(game, "cfg", None) or extra.get("cfg") or getattr(session, "cfg", None) or {}
+    if not cfg:
+        return {}
+    cfg = copy.deepcopy(cfg)
+    if live_w and live_h:
+        try:
+            adapt_cfg_to_screen(cfg, live_w, live_h)
+        except Exception:
+            pass
+    return cfg
+
+
+def _grab_screen():
+    global _SCREEN
+    try:
+        if _SCREEN is None:
+            from btd6ai.game_io import Screen
+            _SCREEN = Screen()
+        return _SCREEN.grab()
+    except Exception:
+        _SCREEN = None
+        return None
+
+
+def _legend_for(regions):
+    return [
+        {"name": row["name"], "kind": row["kind"], "color": COLORS["failed"] if row.get("failed") else COLORS.get(row["kind"], "white"),
+         "rect": row["rect"], "value": "unreadable" if row.get("failed") else row.get("value")}
+        for row in regions
+    ]
+
+
 def collect(runs, env=None, session=None, extra=None):
     """Build the snapshot the Troubleshooting tab reads."""
     extra = extra or {}
+    prev = read_snapshot(runs)
+    finished = bool(extra.get("game_finished"))
+    in_game = bool(
+        getattr(session, "in_game", False)
+        or extra.get("game_started")
+        or extra.get("in_game")
+    )
     game = getattr(env, "game", None) if env is not None else None
-    cfg = getattr(env, "cfg", None) or getattr(game, "cfg", None) or extra.get("cfg") or {}
     window = winutil.game_client_size()
     screen = getattr(game, "screen", None)
-    live_w = int(window[0]) if window else int(getattr(screen, "w", 0) or (cfg.get("screen") or {}).get("w") or 0)
-    live_h = int(window[1]) if window else int(getattr(screen, "h", 0) or (cfg.get("screen") or {}).get("h") or 0)
+    live_w = int(window[0]) if window else int(getattr(screen, "w", 0) or 0)
+    live_h = int(window[1]) if window else int(getattr(screen, "h", 0) or 0)
+    cfg = _live_cfg(env, game, session, extra, live_w, live_h)
+    if not live_w:
+        live_w = int((cfg.get("screen") or {}).get("w") or prev.get("screen_width") or 0)
+    if not live_h:
+        live_h = int((cfg.get("screen") or {}).get("h") or prev.get("screen_height") or 0)
     dpi = winutil.display_dpi()
-    values = {
-        "money": getattr(env, "hud_money", None) if env is not None else None,
-        "lives": getattr(env, "hud_lives", None) if env is not None else None,
-        "round": getattr(env, "hud_round", None) if env is not None else None,
-    }
+    live_values = env is not None
+    if live_values:
+        values = {
+            "money": getattr(env, "hud_money", None),
+            "lives": getattr(env, "hud_lives", None),
+            "round": getattr(env, "hud_round", None),
+        }
+    else:
+        values = dict(prev.get("values") or {"money": None, "lives": None, "round": None})
+        for key in extra.get("values") or {}:
+            values[key] = extra["values"][key]
     failed = []
-    money_ocr = str(getattr(game, "money_ocr", None) or getattr(env, "money_ocr", None) or extra.get("money_ocr") or "")
+    money_ocr = str(getattr(game, "money_ocr", None) or getattr(env, "money_ocr", None) or extra.get("money_ocr") or prev.get("money_ocr") or "")
     if money_ocr == "unreadable":
         failed.append("money")
         values["money"] = "unreadable"
-    regions = live_regions(cfg, values, failed)
-    last_game = extra.get("last_game") or getattr(session, "last_game_towers", None) or getattr(env, "last_game_towers", None)
+    if _cfg_has_reads(cfg):
+        regions = live_regions(cfg, values, failed)
+        if not live_values:
+            kept = {row.get("name"): row for row in (prev.get("regions") or [])}
+            for row in regions:
+                old = kept.get(row.get("name"))
+                if old is None:
+                    continue
+                if row.get("value") in (None, "") and old.get("value") not in (None, ""):
+                    row["value"] = old.get("value")
+                if old.get("failed") and row.get("value") in (None, "", "unreadable"):
+                    row["failed"] = True
+        legend = _legend_for(regions)
+    else:
+        regions = list(prev.get("regions") or [])
+        legend = list(prev.get("legend") or [])
+        if not values:
+            values = dict(prev.get("values") or {})
+    last_game = extra.get("last_game")
+    if last_game is None:
+        last_game = getattr(session, "last_game_towers", None) or getattr(env, "last_game_towers", None)
+    if finished and not last_game:
+        last_game = towers_from_env(env)
+        if env is not None:
+            try:
+                env.last_game_towers = list(last_game or [])
+            except Exception:
+                pass
+    if extra.get("kept_previous_game"):
+        towers = list(prev.get("towers") or last_game or [])
+        finished_game = bool(prev.get("finished_game") or towers)
+    elif finished or extra.get("last_game") is not None:
+        towers = list(last_game or [])
+        finished_game = True
+    elif last_game:
+        towers = list(last_game)
+        finished_game = True
+    else:
+        towers = list(prev.get("towers") or [])
+        finished_game = bool(prev.get("finished_game"))
     heartbeat_age = None
     if session is not None and getattr(session, "last_heartbeat", ""):
         try:
@@ -297,22 +490,26 @@ def collect(runs, env=None, session=None, extra=None):
         "hud_dpi": dpi,
         "cfg_width": int((cfg.get("screen") or {}).get("w") or 0),
         "cfg_height": int((cfg.get("screen") or {}).get("h") or 0),
-        "money_rect": _money_rect(cfg),
+        "money_rect": _money_rect(cfg) if cfg else prev.get("checks", {}).get("money_rect"),
         "lives_rect": list((cfg.get("regions") or {}).get("lives") or []) or None,
         "round_rect": list((cfg.get("regions") or {}).get("round") or []) or None,
         "cash_required_failed": bool(getattr(game, "cash_unreadable", False) or getattr(env, "cash_unreadable", False)),
         "cash_tried": getattr(game, "cash_tried", None) or getattr(env, "cash_tried", None),
         "panel_covers_cash": bool(getattr(game, "panel_covered_cash", False)),
         "money_ocr": money_ocr or "ok",
-        "opening_cash": getattr(env, "opening_cash", None) if env is not None else extra.get("opening_cash"),
-        "game_started": bool(getattr(session, "in_game", False) or extra.get("game_started")),
+        "opening_cash": getattr(env, "opening_cash", None) if env is not None else extra.get("opening_cash", prev.get("opening_cash")),
+        "game_started": bool(in_game or finished),
         "distributed": session is not None,
         "alignment_status": getattr(session, "alignment_status", "") if session is not None else extra.get("alignment_status"),
         "disabled_slots": len(getattr(session, "disabled_slots", []) or []) if session is not None else extra.get("disabled_slots"),
         "pop_review": bool(getattr(env, "_end_pops_read", False)),
         "pop_crop_off_screen": bool(getattr(env, "pop_crop_off_screen", False)),
-        "pops_expected": getattr(env, "pops_expected", None) if env is not None else extra.get("pops_expected"),
-        "pops_uploaded": getattr(session, "pops_uploaded", None) if session is not None else extra.get("pops_uploaded"),
+        "pops_expected": extra.get("pops_expected", getattr(env, "pops_expected", None) if env is not None else prev.get("checks", {}).get("pops_expected")),
+        "pops_uploaded": (
+            len(towers) if extra.get("kept_previous_game")
+            else extra.get("pops_uploaded", getattr(session, "pops_uploaded", None) if session is not None else prev.get("checks", {}).get("pops_uploaded"))
+        ),
+        "placed_towers": len(towers),
         "heartbeat_age": heartbeat_age,
         "current_model_id": ((getattr(session, "active", None) or {}).get("model_id") if session is not None else ""),
         "active_model_id": ((getattr(session, "active", None) or {}).get("model_id") if session is not None else ""),
@@ -322,7 +519,21 @@ def collect(runs, env=None, session=None, extra=None):
         "debug_frames": _debug_exists(("money_unreadable_", "pops_", "review_miss_")),
         "scale": list(screen_scale(cfg) if cfg else (1.0, 1.0)),
     }
-    warnings = evaluate(state)
+    current_log = list(prev.get("current_warning_log") or [])
+    warning_active = list(prev.get("warning_active") or [])
+    warning_log = list(prev.get("warning_log") or [])
+    if in_game or finished:
+        current_log, warning_active = append_warning_log(current_log, warning_active, evaluate(state))
+    if finished:
+        warning_log = current_log
+        current_log = []
+        warning_active = []
+        displayed = warning_log
+    elif warning_log or finished_game:
+        displayed = warning_log
+    else:
+        displayed = current_log
+    warning_lines = format_warning_log(displayed)
     picture = picture_path(runs)
     frame = None
     if game is not None:
@@ -333,14 +544,16 @@ def collect(runs, env=None, session=None, extra=None):
     if frame is None:
         kept = getattr(env, "_field_frame", None) if env is not None else None
         frame = kept
+    if frame is None:
+        frame = _grab_screen()
     if frame is not None:
         try:
             import cv2
             cv2.imwrite(picture, frame)
         except Exception:
-            picture = ""
+            picture = prev.get("screenshot") or (picture if os.path.isfile(picture) else "")
     else:
-        picture = picture if os.path.isfile(picture) else ""
+        picture = prev.get("screenshot") or (picture if os.path.isfile(picture) else "")
     payload = {
         "ts": time.time(),
         "screenshot": picture,
@@ -351,15 +564,16 @@ def collect(runs, env=None, session=None, extra=None):
         "values": values,
         "money_ocr": state["money_ocr"],
         "opening_cash": state["opening_cash"],
-        "towers": list(last_game or []),
-        "tower_lines": tower_lines(last_game),
-        "warnings": warnings,
+        "towers": towers,
+        "tower_lines": tower_lines(towers, finished=finished_game),
+        "warnings": warning_lines,
+        "warning_lines": warning_lines,
+        "warning_log": warning_log,
+        "current_warning_log": current_log,
+        "warning_active": warning_active,
+        "finished_game": finished_game,
         "checks": state,
-        "legend": [
-            {"name": row["name"], "kind": row["kind"], "color": COLORS["failed"] if row.get("failed") else COLORS.get(row["kind"], "white"),
-             "rect": row["rect"], "value": "unreadable" if row.get("failed") else row.get("value")}
-            for row in regions
-        ],
+        "legend": legend,
     }
     path = snapshot_path(runs)
     tmp = path + ".tmp"

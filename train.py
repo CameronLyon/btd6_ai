@@ -202,6 +202,15 @@ def run_episode(env, agent, cfg, stop, max_steps=3000, verbose=False, session=No
                 continue
             if session.take_skip():
                 force_start = True
+        elif feed is not None and getattr(feed, "runs", None):
+            now = time.time()
+            if now - float(getattr(env, "_trouble_at", 0.0) or 0.0) >= 0.4:
+                env._trouble_at = now
+                try:
+                    from btd6ai import troubleshoot
+                    troubleshoot.collect(feed.runs, env=env, extra={"in_game": True})
+                except Exception:
+                    pass
         if feed is not None and feed.paused():
             feed.note_status(env, agent, "paused")
             time.sleep(0.25)
@@ -1103,7 +1112,8 @@ def train_session(args, cfg, stop, deadline, stage, completed=()):
                 log.info("Uploaded game evidence. Weights were not saved on this PC.")
             try:
                 from btd6ai import troubleshoot
-                troubleshoot.collect(args.runs, env=env, session=session)
+                extra = None if session is not None else {"game_finished": True}
+                troubleshoot.collect(args.runs, env=env, session=session, extra=extra)
             except Exception:
                 pass
             else:

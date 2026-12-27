@@ -6655,6 +6655,139 @@ def troubleshoot_snapshot_lists_regions_and_unknown_towers():
 
 
 @test
+def troubleshoot_keeps_last_game_after_the_trainer_stops():
+    import tempfile
+    from btd6ai import troubleshoot
+    from btd6ai.troubleshoot import collect, read_snapshot
+
+    runs = tempfile.mkdtemp()
+    cfg = {
+        "screen": {"w": 1920, "h": 1080},
+        "regions": {"money": [10, 10, 40, 20], "lives": [60, 10, 40, 20], "round": [100, 10, 40, 20]},
+        "pops": {"y": 40, "h": 20, "left_cx": 80, "right_cx": 200, "half_w": 30, "bar_y": 20, "bar_h": 16,
+                 "review": {"open": [300, 400], "back": [500, 500]}},
+    }
+    towers = [{
+        "tower": "dart_monkey", "slot": 1, "pops": 12, "counter_kind": "pops",
+        "total_spent": 200, "placed_round": 0, "rounds_owned": 4, "tiers": [0, 0, 0],
+        "targeting": "First", "pop_ok": True, "pop_recovery": "read",
+    }]
+    old_window = troubleshoot.winutil.game_client_size
+    troubleshoot.winutil.game_client_size = lambda: None
+    try:
+        collect(runs, extra={"cfg": cfg, "game_started": True, "in_game": True})
+        started = read_snapshot(runs)
+        assert started["regions"]
+        assert started["current_warning_log"]
+        assert "warning" in started["warnings"][0] or "error" in started["warnings"][0]
+        collect(runs, extra={"cfg": cfg, "last_game": towers, "game_finished": True})
+        finished = read_snapshot(runs)
+        assert finished["towers"][0]["tower"] == "dart_monkey"
+        assert finished["warning_log"]
+        assert finished["current_warning_log"] == []
+        assert any("Game window was not found" in line for line in finished["warnings"])
+        stamp = finished["warning_log"][0]["clock"]
+        assert stamp and stamp[2] == ":"
+        collect(runs)
+        idle = read_snapshot(runs)
+        assert idle["regions"]
+        assert idle["towers"][0]["slot"] == 1
+        assert idle["warning_log"][0]["clock"] == stamp
+        moved = dict(cfg)
+        moved["regions"] = dict(cfg["regions"])
+        moved["regions"]["money"] = [18, 14, 40, 20]
+        collect(runs, extra={"cfg": moved})
+        updated = read_snapshot(runs)
+        cash = [row for row in updated["regions"] if row["kind"] == "cash"][0]
+        assert cash["rect"] == [18, 14, 40, 20]
+        assert updated["towers"][0]["tower"] == "dart_monkey"
+        next_towers = [{
+            "tower": "tack_shooter", "slot": 2, "pops": 3, "counter_kind": "pops",
+            "total_spent": 280, "placed_round": 6, "rounds_owned": 2, "tiers": [0, 0, 0],
+            "targeting": "First", "pop_ok": True, "pop_recovery": "read",
+        }]
+        collect(runs, extra={"cfg": moved, "game_started": True, "in_game": True})
+        during = read_snapshot(runs)
+        assert during["towers"][0]["tower"] == "dart_monkey"
+        assert during["warning_log"][0]["clock"] == stamp
+        collect(runs, extra={"cfg": moved, "last_game": next_towers, "game_finished": True})
+        replaced = read_snapshot(runs)
+        assert replaced["towers"][0]["tower"] == "tack_shooter"
+        assert replaced["warning_log"]
+        assert replaced["warning_log"][0]["clock"] != stamp or replaced["towers"][0]["slot"] == 2
+    finally:
+        troubleshoot.winutil.game_client_size = old_window
+
+
+@test
+def a_new_game_clears_the_previous_pop_sample_counts():
+    from btd6ai.envbase import BaseEnv
+
+    class Tiny(BaseEnv):
+        def _reset_game(self):
+            return 650, 200
+
+        def _place(self, t, slot):
+            return False, self.money
+
+        def _upgrade(self, tw, path):
+            return False, self.money
+
+        def _play_round(self):
+            return {"status": "ok", "money": self.money, "lives": self.lives}
+
+    env = Tiny(make_cfg(4), Knowledge(None), np.random.default_rng(0))
+    env.pops_expected = 16
+    env.pops_read = 16
+    env.pops_unknown = 0
+    env.reset()
+    assert env.pops_expected == 0
+    assert env.pops_read == 0
+    assert env.pops_unknown == 0
+
+
+@test
+def an_abort_before_any_tower_does_not_warn_about_the_previous_game():
+    import tempfile
+    from btd6ai.troubleshoot import collect, evaluate, read_snapshot
+
+    runs = tempfile.mkdtemp()
+    towers = [{
+        "tower": "dart_monkey", "slot": 1, "pops": 12, "counter_kind": "pops",
+        "total_spent": 200, "placed_round": 0, "rounds_owned": 4, "tiers": [0, 0, 0],
+        "targeting": "First", "pop_ok": True, "pop_recovery": "read",
+    }]
+    collect(runs, extra={"last_game": towers, "game_finished": True, "pops_expected": 1, "pops_uploaded": 1})
+    collect(runs, extra={"kept_previous_game": True, "pops_expected": 16, "pops_uploaded": 0})
+    saved = read_snapshot(runs)
+    assert saved["towers"][0]["tower"] == "dart_monkey"
+    assert not any("pop rows" in line for line in saved.get("warnings") or [])
+    stale = evaluate({
+        "window_found": True, "screen_width": 1920, "screen_height": 1080,
+        "placed_towers": 0, "pops_expected": 16, "pops_uploaded": 0,
+    })
+    assert not any("pop rows" in line for line in stale)
+
+
+@test
+def troubleshoot_warning_log_stacks_with_timestamps():
+    from btd6ai.troubleshoot import append_warning_log, format_warning_log
+
+    log, active = append_warning_log([], [], ["Cash stayed unreadable."], now=1_700_000_000)
+    assert len(log) == 1
+    assert log[0]["level"] == "error"
+    assert log[0]["clock"]
+    log, active = append_warning_log(log, active, ["Cash stayed unreadable."], now=1_700_000_010)
+    assert len(log) == 1
+    log, active = append_warning_log(log, active, [], now=1_700_000_020)
+    log, active = append_warning_log(log, active, ["Cash stayed unreadable."], now=1_700_000_030)
+    assert len(log) == 2
+    lines = format_warning_log(log)
+    assert lines[0].count("  ") >= 2
+    assert "error" in lines[0]
+
+
+@test
 def v2_replay_rows_are_1144_wide():
     from btd6ai.campaign import TOWER_LIST
     from btd6ai.dqn import DQNAgent
@@ -6677,6 +6810,219 @@ def v2_replay_rows_are_1144_wide():
     agent.remember(obs, 0, 1.0, obs, np.ones(env_model.n_actions, bool), 1.0)
     assert agent.replay.s.shape[1] == 1144
     assert int(agent.replay.n) >= 1
+
+
+def _cash_frame_game(frame, money_rect, screen_size):
+    from btd6ai.game_io import Game, OCR
+
+    class FrameScreen:
+        def __init__(self, img):
+            self.frame = img
+            self.h, self.w = img.shape[0], img.shape[1]
+
+        def grab(self, rect=None):
+            if rect is None:
+                return self.frame.copy()
+            x, y, w, h = [int(v) for v in rect]
+            return self.frame[y:y + h, x:x + w].copy()
+
+    g = Game.__new__(Game)
+    g.cfg = {
+        "regions": {"money": list(money_rect)},
+        "screen": {"w": int(screen_size[0]), "h": int(screen_size[1])},
+        "ocr": {"backend": "auto", "threshold": 190, "scale": 3},
+    }
+    g.screen = FrameScreen(frame)
+    g.ocr = OCR(g.cfg["ocr"])
+    g.sleep = lambda _s: None
+    g.last_over = None
+    g.last_cash = None
+    g._rejected = 99
+    g._money_crop_orig = list(money_rect)
+    g.MONEY_LEFT_EXT = Game.MONEY_LEFT_EXT
+    g.panel_open = lambda: None
+    g.ensure_closed = lambda: None
+    return g
+
+
+@test
+def cash_digits_crop_starts_after_the_dollar_sign():
+    from btd6ai.game_io import Game
+
+    g = Game.__new__(Game)
+    g.cfg = {"regions": {"money": [348, 17, 96, 44]}, "screen": {"w": 1920, "h": 1080}}
+    g.screen = type("S", (), {"w": 1920, "h": 1080})()
+    g._money_crop_orig = [348, 17, 96, 44]
+    assert g._money_digits_rect() == [364, 17, 96, 44]
+    assert g._money_fallback_rect() == [348, 17, 96, 44]
+
+    g.cfg = {"regions": {"money": [568, 105, 130, 50]}, "screen": {"w": 2880, "h": 1800}}
+    g.screen = type("S", (), {"w": 2880, "h": 1800})()
+    g._money_crop_orig = [568, 105, 130, 50]
+    assert g._money_digits_rect() == [576, 105, 130, 50]
+    assert g._money_fallback_rect() == [568, 105, 130, 50]
+
+
+@test
+def saved_cash_screenshots_read_the_hud_balance():
+    """The debug frames named in the cash-misread report were already replaced. These copies are the
+    remaining 2880x1800 frames, plus $650 which the report also required."""
+    root = os.path.join("btd6ai", "testdata", "cash")
+    frames = [
+        ("cash_650.png", 650, [568, 105, 130, 50]),
+        ("cash_33.png", 33, [568, 105, 130, 50]),
+        ("cash_12.png", 12, [568, 105, 130, 50]),
+        ("cash_115.png", 115, [568, 105, 130, 50]),
+        ("cash_766.png", 766, [568, 105, 130, 50]),
+        ("cash_329.png", 329, [568, 105, 130, 50]),
+    ]
+    # Optional copies of the report frames, if they are restored later.
+    for name, expect in (("cash_2851.png", 2851), ("cash_67.png", 67)):
+        path = os.path.join(root, name)
+        if os.path.isfile(path):
+            frames.append((name, expect, [348, 17, 96, 44]))
+    for name, expect, rect in frames:
+        path = os.path.join(root, name)
+        assert os.path.isfile(path), path
+        frame = cv2.imread(path)
+        assert frame is not None, path
+        g = _cash_frame_game(frame, rect, (frame.shape[1], frame.shape[0]))
+        got = g._read_money_plain()
+        assert got == expect, (name, got, expect)
+
+
+@test
+def a_lone_dollar_one_still_reads_through_the_fallback_crop():
+    path = os.path.join("btd6ai", "testdata", "money_lone1.png")
+    crop = cv2.imread(path)
+    assert crop is not None
+    frame = np.zeros((1080, 1920, 3), np.uint8)
+    frame[0:crop.shape[0], 300:300 + crop.shape[1]] = crop
+    g = _cash_frame_game(frame, [366, 22, 99, 40], (1920, 1080))
+    got = g._read_money_plain()
+    assert got == 1, got
+
+
+@test
+def a_leading_dollar_misread_never_sets_the_bank():
+    from btd6ai.game_io import leading_dollar_suspect
+    from btd6ai.real_env import RealEnv
+
+    assert leading_dollar_suspect(5133, 85133) is True
+    assert leading_dollar_suspect(5133, 8133) is True
+    assert leading_dollar_suspect(5133, 5133) is False
+    assert leading_dollar_suspect(5133, 6200) is False
+    assert leading_dollar_suspect(8, 228) is False
+
+    class Counter:
+        def __init__(self, reads, digits):
+            self.reads, self.digits = list(reads), digits
+            self.n = 0
+
+        def peek_money(self):
+            self.n += 1
+            if not self.reads:
+                return None
+            return self.reads.pop(0)
+
+        def read_cash_digits(self):
+            return self.digits
+
+        def ensure_closed(self):
+            pass
+
+    env = RealEnv.__new__(RealEnv)
+    env.money = 5133
+    env.hud_money = 5133
+    env.game = Counter([85133, 85133, 5133], digits=5133)
+    assert env.sync_bank() == 5133
+    assert env.money == 5133
+    env.game = Counter([85133, 5133], digits=5133)
+    env.money = 5133
+    assert env.sync_bank() == 5133
+
+
+@test
+def a_real_cash_rise_confirmed_by_a_second_screenshot_is_accepted():
+    from btd6ai.real_env import RealEnv
+
+    class Counter:
+        def __init__(self):
+            self.n = 0
+
+        def peek_money(self):
+            self.n += 1
+            return 80000
+
+        def read_cash_digits(self):
+            self.n += 1
+            return 80000
+
+        def ensure_closed(self):
+            pass
+
+    env = RealEnv.__new__(RealEnv)
+    env.money = 1000
+    env.hud_money = 1000
+    env.game = Counter()
+    assert env.sync_bank() == 80000
+    assert env.money == 80000
+    assert env.game.n >= 3                                 # two peeks, then a new digits-only screenshot
+
+
+@test
+def an_existing_cash_crop_file_does_not_change_the_crop_at_startup():
+    from btd6ai.game_io import Game
+
+    folder = "debug"
+    os.makedirs(folder, exist_ok=True)
+    path = os.path.join(folder, "cash_crop.json")
+    previous = None
+    if os.path.isfile(path):
+        with open(path, encoding="utf-8") as fh:
+            previous = fh.read()
+    try:
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump({"money": [334, 13, 112, 52]}, fh)
+        g = Game.__new__(Game)
+        g.cfg = {"regions": {"money": [348, 17, 96, 44]}, "pops": {}}
+        g._money_crop_orig = [348, 17, 96, 44]
+        g._pop_crop_orig = {}
+        g.cash_crop_adjusted = True
+        g._load_runtime_crops()
+        assert g.cfg["regions"]["money"] == [348, 17, 96, 44]
+        assert g.cash_crop_adjusted is False
+        assert not os.path.isfile(path)
+    finally:
+        if previous is not None:
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(previous)
+        elif os.path.isfile(path):
+            os.remove(path)
+
+
+@test
+def peek_money_keeps_the_last_trusted_cash_when_a_leading_digit_is_not_confirmed():
+    from btd6ai.game_io import Game
+
+    g = Game.__new__(Game)
+    g.last_cash = 5133
+    g.money_ocr = "ok"
+    g._close_panel_for_cash = lambda: True
+    reads = {"n": 0}
+
+    def fake_read(*_a, **_k):
+        reads["n"] += 1
+        return 85133
+
+    g._read_number = fake_read
+    g.read_cash_digits = lambda *a, **k: 5133
+    assert g.peek_money() == 5133
+    assert g.last_cash == 5133
+    g.read_cash_digits = lambda *a, **k: 85133
+    g._read_number = fake_read
+    assert g.peek_money() == 85133
+    assert g.last_cash == 85133
 
 
 if __name__ == "__main__":

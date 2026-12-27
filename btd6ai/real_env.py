@@ -10,7 +10,7 @@ from . import actions
 from . import prices as price_table
 from . import trackscan
 from .envbase import AutomationHeld, BaseEnv, GameStateError
-from .game_io import Game, Screen, save_debug_image
+from .game_io import Game, Screen, cash_reads_agree, large_cash_rise, leading_dollar_suspect, save_debug_image
 from .hudmap import adapt_cfg_to_screen, screen_scale
 
 log = logging.getLogger("env")
@@ -145,6 +145,9 @@ class RealEnv(BaseEnv):
         self.end_hud_round = None
         self.pop_recovery = {}
         self.pops_recovery_used = False
+        self.pops_expected = 0
+        self.pops_read = 0
+        self.pops_unknown = 0
         tried_menu = False
         test_restarts = 0                                # Test mode: restarts of a game that had already begun (at most 2 a call)
         for attempt in range(5):
@@ -815,6 +818,23 @@ class RealEnv(BaseEnv):
                 log.info("cash look $%d was the counter with an extra digit - full read is $%d", agreed, int(full))
                 return self._set_bank(int(full))
             log.info("cash look $%d looks like $%d with an extra digit - keeping $%d", agreed, old, old)
+            return self.money
+        # A misread '$' becomes a leading digit: 5133 -> 85133, or 5133 -> 8133. Two looks can agree and
+        # still both be wrong. A large rise inside the round is confirmed the same way, with a new screenshot.
+        if leading_dollar_suspect(old, agreed) or large_cash_rise(old, agreed):
+            confirm = None
+            reader = getattr(self.game, "read_cash_digits", None)
+            if reader is None:
+                reader = getattr(self.game, "peek_money", None)
+            if reader is not None:
+                try:
+                    confirm = reader()
+                except Exception:
+                    confirm = None
+            if confirm is not None and cash_reads_agree(confirm, agreed):
+                log.info("cash rise $%d -> $%d confirmed by a new read", old, agreed)
+                return self._set_bank(agreed)
+            log.info("cash look $%d was not confirmed (read %s) - keeping $%d", agreed, confirm, old)
             return self.money
         return self._set_bank(agreed)
 
