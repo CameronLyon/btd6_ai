@@ -995,6 +995,17 @@ def train_session(args, cfg, stop, deadline, stage, completed=()):
                     if stop.wait(0.5):
                         break
                     continue
+                if session.paused:
+                    session.hud["task"] = session.activity_text() or "paused"
+                    session.publish_status()
+                    if stop.wait(0.5):
+                        break
+                    continue
+                try:
+                    session.full_sync()
+                    session.attach(agent, env)
+                except Exception as exc:
+                    log.warning("sync before the game failed (%s)", exc)
                 if not session.ready_for_game():
                     session.hud["task"] = session.block_reason or "waiting for a server model"
                     session.publish_status()
@@ -1007,7 +1018,7 @@ def train_session(args, cfg, stop, deadline, stage, completed=()):
                     except Exception as exc:
                         log.warning("still waiting for the server (%s)", exc)
                     continue
-                if not session.begin_game(env, agent):
+                if not session.in_game and not session.begin_game(env, agent):
                     if stop.wait(1.0):
                         break
                     continue
@@ -1045,6 +1056,26 @@ def train_session(args, cfg, stop, deadline, stage, completed=()):
                 break
             except GameStateError as e:
                 agent.flush()
+                cash_only = "money counter" in str(e)
+                if cash_only and not args.sim:
+                    log.warning("cash counter failed (%s) - keeping the session and carrying on with the last balance $%s",
+                                e, getattr(env, "money", "?"))
+                    try:
+                        env.cash_unreadable = True
+                        if getattr(env, "game", None) is not None:
+                            env.game.cash_unreadable = True
+                    except Exception:
+                        pass
+                    try:
+                        if env.game.state() == "idle":
+                            log.warning("money still unreadable in the build phase - starting the round so income comes in")
+                            env.game.press_start()
+                    except Exception as ex:
+                        log.warning("could not start the round blindly: %r", ex)
+                    if stop.wait(1.0):
+                        stop_reason = "stopped by user (F10)"
+                        break
+                    continue
                 if session is not None and session.in_game:
                     session.finish(env, agent, "tracking_loss")
                 errors += 1

@@ -936,7 +936,15 @@ class BuildModel:
         tw.spent += max(int(cost), 0)
         self.actions_since_start += 1
         if cost > 0 and self.table_upgrade(tw.t, p, tw.tiers[p]) is None:      # a table price is never re-measured: income skews a money drop
-            self.k.upg_cost[key] = int(cost)
+            learned = int(cost)
+            prev = self.k.upg_cost.get(self.ukey(tw.t, p, tw.tiers[p] - 1)) if tw.tiers[p] >= 2 else None
+            floor = int(getattr(self, "tier5_min", 14000) or 14000)
+            if tw.tiers[p] >= 5 and learned < floor:
+                learned = 0
+            elif prev is not None and learned < int(prev):
+                learned = 0
+            if learned > 0:
+                self.k.upg_cost[key] = learned
         self.k.upg_fail.pop(key, None)
         tw.merged[p] = False         # upgrading a handler whose beast was merged away gives it a fresh beast
         from .dist.trace import note

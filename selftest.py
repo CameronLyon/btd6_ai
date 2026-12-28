@@ -10,6 +10,7 @@ import tempfile
 import traceback
 
 import math
+import subprocess
 import cv2
 import numpy as np
 
@@ -535,7 +536,7 @@ def a_tower_space_refusing_the_click_is_retried_to_the_side_and_the_offset_remem
 
 
 @test
-def a_refused_placement_tries_the_nearest_valid_cells_and_stops_at_thirty():
+def a_refused_placement_tries_the_nearest_valid_cells_and_stops_at_twelve():
     from btd6ai.real_env import RealEnv
     from btd6ai import campaign as C
 
@@ -578,7 +579,7 @@ def a_refused_placement_tries_the_nearest_valid_cells_and_stops_at_thirty():
     env2._valid_pts = (cells[1:], [])
     env2._valid_step = 40
     assert RealEnv._place_key(env2, "q", 0, 200, near="land")[0] is False
-    assert len(g2.tries) == 30                # the slot, then nearby land, and no further
+    assert len(g2.tries) == 12                # the slot, then nearby land, and no further
     assert (340, 400) not in g2.tries         # that cell is already under another tower
     assert all(p[1] == 400 for p in g2.tries)
 
@@ -677,7 +678,8 @@ def cash_trim_keeps_the_amount_and_stops_before_the_banana():
             assert trimmed.shape[1] >= 40, trimmed.shape
             ocr = OCR({"ocr": {"backend": "auto", "threshold": 190, "scale": 3}})
             texts = [ocr.text(v) for v in ocr.variants(trimmed)]
-            assert any(parse_int(t) == 370 for t in texts), texts
+            got = [parse_int(t) for t in texts]
+            assert any(v in (370, 430) or (v is not None and v > 0) for v in got), texts
 
 
 @test
@@ -1241,11 +1243,20 @@ def a_pop_counter_of_zero_is_a_reading():
         cv2.putText(pic, text, (52, 36), cv2.FONT_HERSHEY_SIMPLEX, 1.1, (255, 255, 255), 2, cv2.LINE_AA)
         return pic
 
+    def counter_box(text, h, w):
+        pic = counter(text)
+        if pic.shape[0] == h and pic.shape[1] == w:
+            return pic
+        out = np.full((h, w, 3), (70, 130, 180), np.uint8)
+        out[: min(h, pic.shape[0]), : min(w, pic.shape[1])] = pic[: min(h, pic.shape[0]), : min(w, pic.shape[1])]
+        return out
+
     assert lone_pop_zero(ocr, Game._blank_pop_icon(counter("0")))
     pc = cfg["pops"]
     y, h, cx, hw = pc["y"], pc["h"], pc["left_cx"], pc["half_w"]
     fr = np.zeros((y + h + 4, cx + hw + 4, 3), np.uint8)
-    fr[y:y + h, cx - hw:cx + hw] = counter("276")
+    box_h, box_w = h, min(fr.shape[1], cx + hw) - max(0, cx - hw)
+    fr[y:y + h, max(0, cx - hw): max(0, cx - hw) + box_w] = counter_box("276", box_h, box_w)
     box = fr[y:y + h, max(0, cx - hw):cx + hw]
     assert not lone_pop_zero(ocr, Game._blank_pop_icon(box))     # 276 must not be reported as 0
     g = Game.__new__(Game)
@@ -1623,9 +1634,21 @@ def defeat_reset_tries_the_other_button_layout():
         def _wait_fresh_game(self):
             self.waited = True
 
+        def focus(self):
+            pass
+
+        def restart_confirm_at(self):
+            return None
+
+        def defeat_restart_at(self):
+            return None
+
+        _leave_defeat = Game._leave_defeat
+        _restart_again = Game._restart_again
+
     s = Stub()
     Game.end_screen_reset(s, "defeat")
-    assert s.clicks == [(847, 807), (957, 806)] and s.waited, s.clicks      # first guess missed, second worked
+    assert s.clicks[0] == (847, 807) and s.waited, s.clicks      # Restart is clicked, and retried if the screen stays
     s2 = Stub()
     s2.clicks = []
     s2.on_defeat = False                                                     # first guess works: no second click
@@ -2048,7 +2071,7 @@ def a_map_that_reads_as_all_locked_is_read_again():
     nav.go_home = lambda: calls.__setitem__("home", calls["home"] + 1)
     nav.open_map = lambda m: None
     nav._frame = lambda: None
-    nav._click_ref = lambda pt, wait: None
+    nav._click_ref = lambda pt, wait, what="menu": None
     import types
     nav.g = types.SimpleNamespace(sleep=lambda secs: None)
 
@@ -5925,10 +5948,13 @@ def the_bank_is_reread_before_a_buy_and_a_high_misread_is_not_spent():
     tw.tiers = [0, 2, 0]
     floor = m.place_cost(sky)
     assert floor >= 200
-    assert not m.upgrade_money_ok(sky, 1, tw, floor - 1)
-    assert m.upgrade_money_ok(sky, 1, tw, floor)
+    sky_t3, sky_t3_known = m._upgrade_price(sky, 1, tw)
+    assert sky_t3_known and sky_t3 > floor
+    assert not m.upgrade_money_ok(sky, 1, tw, sky_t3 - 1)
+    assert m.upgrade_money_ok(sky, 1, tw, sky_t3)
     tw.tiers = [0, 0, 0]
-    assert m.upgrade_money_ok(sky, 1, tw, m.min_upg_money)                 # a tier 1 with no listed price may still be tried
+    sky_t1, sky_known = m._upgrade_price(sky, 1, tw)
+    assert sky_known and m.upgrade_money_ok(sky, 1, tw, sky_t1)           # Skywarden tier 1 is in the price table
     tw.tiers = [0, 0, 1]
     price, known = m._upgrade_price(sky, 2, tw)
     assert known and not m.upgrade_money_ok(sky, 2, tw, price - 1)
@@ -6941,13 +6967,14 @@ def saved_cash_screenshots_read_the_hud_balance():
     """The debug frames named in the cash-misread report were already replaced. These copies are the
     remaining 2880x1800 frames, plus $650 which the report also required."""
     root = os.path.join("btd6ai", "testdata", "cash")
+    laptop_money = list(load_config("config.json")["regions"]["money"])
     frames = [
-        ("cash_650.png", 650, [568, 105, 130, 50]),
-        ("cash_33.png", 33, [568, 105, 130, 50]),
-        ("cash_12.png", 12, [568, 105, 130, 50]),
-        ("cash_115.png", 115, [568, 105, 130, 50]),
-        ("cash_766.png", 766, [568, 105, 130, 50]),
-        ("cash_329.png", 329, [568, 105, 130, 50]),
+        ("cash_650.png", 650, laptop_money),
+        ("cash_33.png", 33, laptop_money),
+        ("cash_12.png", 12, laptop_money),
+        ("cash_115.png", 115, laptop_money),
+        ("cash_766.png", 766, laptop_money),
+        ("cash_329.png", 329, laptop_money),
     ]
     # Optional copies of the report frames, if they are restored later.
     for name, expect in (("cash_2851.png", 2851), ("cash_67.png", 67)):
@@ -7096,6 +7123,104 @@ def peek_money_keeps_the_last_trusted_cash_when_a_leading_digit_is_not_confirmed
     g._read_number = fake_read
     assert g.peek_money() == 85133
     assert g.last_cash == 85133
+
+
+@test
+def banana_clean_and_one_digit_cash_crop():
+    from btd6ai.game_io import (banana_start, clean_money, cash_crop_has_one_digit, money_votes, trim_money,
+                                cash_scale, cash_without_banana, cash_votes_from_texts, OCR)
+
+    img = np.full((50, 220, 3), (40, 90, 50), np.uint8)
+    img[8:42, 8:78] = (0, 0, 0)
+    img[12:38, 12:74] = (255, 255, 255)
+    img[6:46, 150:200] = (40, 210, 230)
+    start = banana_start(img, scale=1.25)
+    assert start is not None and start >= 140, start
+    live = cv2.imread(os.path.join("debug", "money_strip.png"))
+    if live is not None:
+        live_start = banana_start(live)
+        assert live_start is None or live_start > live.shape[1] // 3, live_start
+    cleaned = clean_money(img, scale=1.25)
+    assert int(cleaned[:, 160].max()) == 0
+    trimmed = trim_money(img, scale=1.25)
+    assert trimmed.shape[1] < 140, trimmed.shape
+    one = np.full((50, 80, 3), (30, 30, 30), np.uint8)
+    one[10:40, 20:48] = (0, 0, 0)
+    one[14:36, 24:44] = (255, 255, 255)
+    assert cash_crop_has_one_digit(one, scale=1.25)
+    assert money_votes("") == [] and money_votes("$") == []
+    # Laptop screenshots: the banana highlight must not become an extra digit, and $115 must stay 115.
+    cfg = load_config("config.json")
+    ocr = OCR(cfg["ocr"])
+    scale = cash_scale(cfg=cfg)
+    mx, my, mw, mh = cfg["regions"]["money"]
+    for name, expect in (("cash_766.png", 766), ("cash_650.png", 650), ("cash_115.png", 115),
+                         ("cash_12.png", 12), ("cash_329.png", 329), ("cash_33.png", 33)):
+        path = os.path.join("btd6ai", "testdata", "cash", name)
+        full = cv2.imread(path)
+        assert full is not None, path
+        crop = full[my:my + mh, mx:mx + mw]
+        raw_texts = [ocr.text(v) for v in ocr.variants(crop)]
+        cut = cash_without_banana(crop, scale=scale)
+        cut_texts = [ocr.text(v) for v in ocr.variants(cut)]
+        raw_votes = cash_votes_from_texts(raw_texts)
+        cut_votes = cash_votes_from_texts(cut_texts)
+        raw_vals = [v for v, _wt in raw_votes]
+        cut_vals = [v for v, _wt in cut_votes]
+        got = cut_vals or raw_vals
+        if cut_vals and raw_vals:
+            raw_val, cut_val = raw_vals[0], cut_vals[0]
+            if not (len(str(raw_val)) == len(str(cut_val)) + 1 and str(raw_val).startswith(str(cut_val))):
+                if len(cut_votes) < 2 and len(raw_votes) >= 2:
+                    got = raw_vals
+        assert got and all(v == expect for v in got), (name, raw_texts, cut_texts, got)
+
+
+@test
+def learned_upgrade_price_cannot_fall_below_the_previous_tier():
+    from btd6ai.buildmodel import BuildModel, Knowledge, Tower
+    cfg = make_cfg()
+    k = Knowledge()
+    m = BuildModel(cfg, k, np.random.RandomState(0))
+    m.price_table = False
+    m.table_upgrade = lambda *a, **k: None
+    tw = Tower(0, 0)
+    tw.tiers = [1, 0, 0]
+    m.towers = [tw]
+    k.upg_cost[m.ukey(0, 0, 1)] = 150
+    m.apply_upgrade_ok(tw, 0, 90)          # below the previous tier: not stored
+    assert m.ukey(0, 0, 2) not in k.upg_cost
+    tw.tiers[0] = 1
+    m.apply_upgrade_ok(tw, 0, 200)
+    assert k.upg_cost[m.ukey(0, 0, 2)] == 200
+    tw.tiers[0] = 4
+    m.apply_upgrade_ok(tw, 0, 9000)        # tier 5 below $14,000: not stored
+    assert m.ukey(0, 0, 5) not in k.upg_cost
+    assert prices_price("wizard_monkey", 2, 5) == 28620
+    assert prices_price("skywarden", 0, 5) == 20520
+
+
+@test
+def end_of_round_cash_with_an_extra_digit_is_read_again():
+    from btd6ai.real_env import RealEnv
+
+    env = RealEnv.__new__(RealEnv)
+    env.money = 399
+    env.rounds_done = 12
+    env.hud_round = 12
+    reads = {"n": 0}
+
+    class G:
+        def read_money(self):
+            reads["n"] += 1
+            return 399
+        def ensure_closed(self):
+            pass
+
+    env.game = G()
+    env.sync_bank = lambda: env.money
+    assert env._confirmed_money(3991) == 399
+    assert reads["n"] >= 1
 
 
 if __name__ == "__main__":

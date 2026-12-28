@@ -273,6 +273,7 @@ class DistSession:
         self.connected = False
         self.connection = "disconnected"
         self.paused = False
+        self._pause_from_alignment = False
         self.killed = load_latch(self.runs) is not None
         self.in_game = False
         self.ready = False
@@ -1546,7 +1547,13 @@ class DistSession:
 
     def begin_game(self, env, agent):
         self.env = env
+        try:
+            self.full_sync()
+        except Exception as exc:
+            self.log.warning("sync before the game failed (%s)", exc)
         self.promote_pending(agent, env)
+        if self.paused or self.killed:
+            return False
         if not self.ready_for_game():
             return False
         if self.start_accepted and self.game_id and not self.in_game:
@@ -2117,9 +2124,17 @@ class DistSession:
         problems = self.alignment_problems()
         if problems and not self.paused:
             self.paused = True
+            self._pause_from_alignment = True
             self.hud["task"] = "paused: " + ",".join(problems)
             release_inputs(env)
-            self.log.info("Input suspended (%s). Automation resumes only after a check passes.", ", ".join(problems))
+            self.log.info("Input suspended (%s). Automation resumes when the check passes again.", ", ".join(problems))
+        elif (not problems and self.paused and getattr(self, "_pause_from_alignment", False)
+              and not self.killed):
+            self.paused = False
+            self._pause_from_alignment = False
+            self._clear_pause_file()
+            self.hud["task"] = "in game" if self.in_game else "ready"
+            self.log.info("BTD6 is back in front and the screen checks passed. Automation resumed.")
 
     def alignment_problems(self):
         from btd6ai import winutil
@@ -2185,6 +2200,7 @@ class DistSession:
             pass
         if action == "stop":
             self.paused = True
+            self._pause_from_alignment = False
             self.skip_armed = False
             if env is not None:
                 release_inputs(env)
@@ -2198,6 +2214,7 @@ class DistSession:
             if problems:
                 return self._finish_ack(cmd, "rejected", "not resuming: " + ", ".join(problems))
             self.paused = False
+            self._pause_from_alignment = False
             self._clear_pause_file()
             self.hud["task"] = "in game" if self.in_game else "ready"
             self.enforce_hold(env)

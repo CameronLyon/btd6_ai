@@ -68,15 +68,17 @@ def pop_digit_crop(img):
     cols = np.where(white.sum(axis=0) >= 2)[0]
     if cols.size == 0:
         return None
+    gap = 14
+    short = 8
     runs, start, prev = [], int(cols[0]), int(cols[0])
     for c in cols[1:]:
         c = int(c)
-        if c - prev > 14:
+        if c - prev > gap:
             runs.append((start, prev))
             start = c
         prev = c
     runs.append((start, prev))
-    wide = [(a, b) for a, b in runs if b - a >= 8]
+    wide = [(a, b) for a, b in runs if b - a >= short]
     if not wide:
         return None
     lo, hi = wide[0]
@@ -116,46 +118,217 @@ def trim_to_text(img, gap=14, pad=5):
     return img[:, max(0, cols[0] - pad): min(img.shape[1], end + pad + 1)]
 
 
-def trim_money(img, gap=14, pad=5):
-    """Crop the cash strip to the digits and leave the banana icon beside them.
+# Cash-strip sizes measured on 1920x1080. Other screens scale these by the live screen height.
+_CASH_GAP = 14
+_CASH_SHORT = 8
+_CASH_DOLLAR_W = (16, 18)
+_CASH_PAD = 5
+_CASH_REF_H = 1080
+
+
+def cash_scale(img=None, cfg=None):
+    """How much larger this cash strip is than the 1080p sizes above."""
+    if cfg:
+        h = int(((cfg.get("screen") or {}).get("h")) or 0)
+        if h > 0:
+            return max(1.0, h / float(_CASH_REF_H))
+    if img is not None and getattr(img, "shape", None) is not None and img.shape[0] > 0:
+        return max(1.0, img.shape[0] / 40.0)
+    return 1.0
+
+
+def _cash_px(scale, px):
+    return max(1, int(round(float(px) * float(scale or 1.0))))
+
+
+def _banana_mask(img):
+    hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
+    # Laptop banana is yellow-orange. The drawn test icon is yellow-green. Dull scenery is left out.
+    banana = ((hsv[:, :, 0] >= 8) & (hsv[:, :, 0] <= 45) & (hsv[:, :, 1] >= 80) & (hsv[:, :, 2] >= 140))
+    return hsv, banana
+
+
+def _mask_runs(mask, gap):
+    cols = np.where(mask)[0]
+    if cols.size == 0:
+        return []
+    runs, start, prev = [], int(cols[0]), int(cols[0])
+    for c in cols[1:]:
+        c = int(c)
+        if c - prev > gap:
+            runs.append((start, prev))
+            start = c
+        prev = c
+    runs.append((start, prev))
+    return runs
+
+
+def banana_start(img, scale=None):
+    """First column of the banana icon beside the cash digits, or None when the icon is not in the crop."""
+    if img is None or getattr(img, "ndim", 0) != 3 or img.shape[1] < 8:
+        return None
+    scale = cash_scale(img) if scale is None else scale
+    _hsv, banana = _banana_mask(img)
+    white = img.min(axis=2) >= 215
+    dark = img.max(axis=2) <= 70
+    cfrac = banana.mean(axis=0)
+    wfrac = white.mean(axis=0)
+    dfrac = dark.mean(axis=0)
+    digit = (wfrac >= 0.18) & (dfrac >= 0.12)
+    color_start = None
+    # An orange HUD can paint most of the crop. Only trust a banana blob when the crop is not mostly that colour.
+    if float(banana.mean()) < 0.50:
+        gap = max(2, _cash_px(scale, 3))
+        min_w = max(8, _cash_px(scale, 10))
+        for a, b in reversed(_mask_runs(cfrac >= 0.22, gap)):
+            if (b - a + 1) >= min_w and a > img.shape[1] * 0.35:
+                color_start = a
+                break
+    start = color_start
+    if start is not None:
+        # The white shine sits just left of the yellow banana. Stop before a digit column.
+        c = start - 1
+        limit = max(0, start - _cash_px(scale, 28))
+        while c >= limit and not digit[c] and (wfrac[c] >= 0.10 or cfrac[c] >= 0.10 or dfrac[c] >= 0.20):
+            start = c
+            c -= 1
+    if start is None:
+        if float(wfrac[-3:].mean()) >= 0.7:
+            c = img.shape[1] - 1
+            while c > 0 and wfrac[c] >= 0.45 and not digit[c]:
+                c -= 1
+            start = c + 1
+        else:
+            dcols = np.where(digit)[0]
+            if dcols.size:
+                last = int(dcols[-1])
+                for a, b in _mask_runs(wfrac >= 0.25, 2):
+                    if a > last and (b - a + 1) >= max(5, _cash_px(scale, 5)):
+                        start = a
+                        break
+    dcols = np.where(digit)[0]
+    if start is not None and dcols.size:
+        start = max(int(start), int(dcols[-1]) + 1)
+    if start is None or start <= _cash_px(scale, _CASH_DOLLAR_W[0]) or start >= img.shape[1] - 2:
+        return None
+    return int(start)
+
+
+def clean_money(img, scale=None):
+    """Paint out the banana icon next to the cash number.
+
+    The icon's highlight is what OCR reads as an extra digit on the end ('$399' -> '3991').
+    """
+    if img is None or getattr(img, "ndim", 0) != 3 or img.size == 0:
+        return img
+    scale = cash_scale(img) if scale is None else scale
+    start = banana_start(img, scale=scale)
+    if start is None:
+        return img
+    out = img.copy()
+    pad = _cash_px(scale, 2)
+    out[:, max(0, start - pad):] = 0
+    return out
+
+
+def money_kept_runs(img, gap=None, pad=None, scale=None):
+    """White outlined glyph runs in the cash strip, left to right. Short leftover banana highlights are dropped."""
+    if img is None or getattr(img, "ndim", 0) != 3 or img.shape[1] < 4:
+        return []
+    scale = cash_scale(img) if scale is None else scale
+    gap = _cash_px(scale, _CASH_GAP) if gap is None else int(gap)
+    short = _cash_px(scale, _CASH_SHORT)
+    white = img.min(axis=2) >= 215
+    dark = img.max(axis=2) <= 70
+    cols = np.where((white.sum(axis=0) >= 2) & (dark.sum(axis=0) >= 2))[0]
+    if cols.size == 0:
+        cols = np.where(white.sum(axis=0) >= 2)[0]
+    if cols.size == 0:
+        return []
+    runs, start, prev = [], int(cols[0]), int(cols[0])
+    for c in cols[1:]:
+        c = int(c)
+        if c - prev > gap:
+            runs.append((start, prev))
+            start = c
+        prev = c
+    runs.append((start, prev))
+    kept = []
+    banana_at = banana_start(img, scale=scale)
+    for a, b in runs:
+        if banana_at is not None and a >= banana_at:
+            continue
+        if (b - a + 1) < short and kept:
+            continue
+        kept.append((a, b))
+    return kept
+
+
+def cash_crop_has_one_digit(img, scale=None):
+    """True when the cleaned cash crop holds one digit-sized glyph. A real $1-$9 after a purchase looks like this."""
+    if img is None or getattr(img, "ndim", 0) != 3:
+        return False
+    scale = cash_scale(img) if scale is None else scale
+    cleaned = clean_money(img, scale=scale)
+    runs = money_kept_runs(cleaned, scale=scale)
+    if not runs:
+        return False
+    dollar_lo, dollar_hi = (_cash_px(scale, w) for w in _CASH_DOLLAR_W)
+    digits = []
+    for a, b in runs:
+        width = b - a + 1
+        if dollar_lo <= width <= dollar_hi + _cash_px(scale, 4) and not digits:
+            continue
+        digits.append((a, b))
+    if len(digits) == 1:
+        return True
+    if len(runs) == 1:
+        return True
+    return False
+
+
+def cash_without_banana(img, scale=None):
+    """Cash crop cut off at the banana. Painting the icon black made '$12' read as '2'."""
+    if img is None or getattr(img, "ndim", 0) != 3 or img.shape[1] < 8:
+        return img
+    scale = cash_scale(img) if scale is None else scale
+    start = banana_start(img, scale=scale)
+    if start is None:
+        return img
+    return img[:, :start]
+
+
+def cash_votes_from_texts(texts):
+    """OCR votes for a cash crop. A leading 0 is the '$' misread, not a balance."""
+    votes = []
+    for txt in texts:
+        digits = re.sub(r"[^0-9]", "", txt or "")
+        if digits.startswith("0") and len(digits) > 1:
+            continue
+        votes.extend(money_votes(txt))
+    return votes
+
+
+def trim_money(img, gap=None, pad=None, scale=None):
+    """Crop the cash strip to the digits after the banana icon has been painted out.
 
     The banana sits inside the money box. One OCR look reads its highlight as an extra digit
-    ('$331' -> '3317', '$186' -> '1867'). The digits are grey; the banana is yellow-green, so the
-    crop stops before the banana and keeps the whole amount.
+    ('$331' -> '3317', '$186' -> '1867'). Pixel sizes are the 1080p values, scaled to this crop.
     """
     if img is None or getattr(img, "ndim", 0) != 3 or img.shape[1] < 8:
         return img
-    chroma = img.max(axis=2).astype(np.int16) - img.min(axis=2).astype(np.int16)
-    coloured = chroma >= 28
-    white = img.min(axis=2) >= 215
-    dark = img.max(axis=2) <= 70
-    # The banana is yellow-green. Anti-aliased '$' and digit edges are also chromatic, but their hue stays
-    # near red/orange, so hue is what separates a real banana column from the number itself.
-    hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
-    banana = (hsv[:, :, 0] >= 35) & (hsv[:, :, 0] <= 100) & (hsv[:, :, 1] >= 18)
-    cols = np.where((white.sum(axis=0) >= 2) & (dark.sum(axis=0) >= 2))[0]
-    if cols.size == 0:
-        return trim_to_text(img, gap=gap, pad=pad)
-    end = int(cols[0])
-    start = int(cols[0])
-    for c in cols[1:]:
-        c = int(c)
-        if c - end > gap:
-            break
-        # A banana column after the digits is not another digit. The '$' edge can contain a few
-        # yellow-green pixels, but its mean hue stays with the digits, so the crop keeps the amount.
-        if (c > start + 8 and float(hsv[:, c, 0].mean()) >= 40
-                and float(banana[:, c].mean()) >= 0.25):
-            break
-        end = c
-    right = end + 1
-    while (right < img.shape[1] and right <= end + pad
-           and not (float(hsv[:, right, 0].mean()) >= 40 and float(banana[:, right].mean()) >= 0.25)):
-        right += 1
-    trimmed = img[:, max(0, start - pad): right]
+    scale = cash_scale(img) if scale is None else scale
+    gap = _cash_px(scale, _CASH_GAP) if gap is None else int(gap)
+    pad = _cash_px(scale, _CASH_PAD) if pad is None else int(pad)
+    cleaned = clean_money(img, scale=scale)
+    runs = money_kept_runs(cleaned, gap=gap, pad=pad, scale=scale)
+    if not runs:
+        return trim_to_text(cleaned, gap=gap, pad=pad)
+    start, end = runs[0][0], runs[-1][1]
+    trimmed = cleaned[:, max(0, start - pad): min(cleaned.shape[1], end + pad + 1)]
     # A misfire that keeps only the '$' leaves a sliver the OCR cannot read. Keep the untrimmed strip then.
-    if trimmed.shape[1] < 16:
-        return img
+    if trimmed.shape[1] < _cash_px(scale, 16):
+        return cleaned if cleaned is not None else img
     return trimmed
 
 
@@ -1433,9 +1606,10 @@ class Game:
         return os.path.join("debug", name)
 
     def _load_runtime_crops(self):
-        """Keep a widened pop crop from a previous recovery. A saved cash crop is ignored.
+        """Drop saved cash and pop crops from a previous recovery.
 
         A wider cash box gives the '$' more room, and OCR then reads that '$' as a leading digit.
+        A recovered pop crop is used for one read only.
         """
         money_path = self._runtime_crop_path("cash_crop.json")
         try:
@@ -1449,14 +1623,9 @@ class Game:
             self.cfg.setdefault("regions", {})["money"] = list(orig)
         pop_path = self._runtime_crop_path("pop_crop.json")
         try:
-            with open(pop_path, encoding="utf-8") as fh:
-                saved = json.load(fh)
-            if isinstance(saved, dict):
-                pops = self.cfg.setdefault("pops", {})
-                for key in ("y", "h", "half_w", "left_cx", "right_cx"):
-                    if saved.get(key) is not None:
-                        pops[key] = int(saved[key])
-        except (OSError, ValueError, TypeError):
+            if os.path.isfile(pop_path):
+                os.remove(pop_path)
+        except OSError:
             pass
 
     def _save_runtime_crop(self, name, payload):
@@ -1589,7 +1758,7 @@ class Game:
             for _ in range(n_tries):
                 img = self.screen.grab(rect)
                 if trim and region_name == "money":
-                    trimmed = trim_money(img)
+                    trimmed = trim_money(img, scale=cash_scale(img, self.cfg))
                     if trimmed is not None and getattr(trimmed, "shape", [0, 0])[1] >= 16:
                         img = trimmed
                 elif trim and region_name == "lives":
@@ -1692,7 +1861,10 @@ class Game:
         out = crop.copy()
         # The burst reaches past the red fist. A fixed 16 px ate the first digit on this screen: '72' became ':72'
         # and the counter never settled. Stop before a tall digit if one starts inside that margin.
-        reach = 16
+        # Laptop pop digits are taller than the 1080p ones. Scale the icon margin with the crop, and keep the
+        # digit test at the original 18 white pixels so a lone 0 is still recognised as a digit.
+        scale = max(1.0, crop.shape[0] / 48.0)
+        reach = max(16, int(round(16 * scale)))
         white = crop.min(axis=2) >= 200
         run = 0
         digit_at = None
@@ -1810,13 +1982,8 @@ class Game:
             pops.update(change)
             got = self._read_pops_once(tower=tower, debug_dir=debug_dir)
             if got is not None:
-                self._save_runtime_crop("pop_crop.json", {
-                    "y": int(pops.get("y") or 0),
-                    "h": int(pops.get("h") or 0),
-                    "half_w": int(pops.get("half_w") or 0),
-                    "left_cx": int(pops.get("left_cx") or 0),
-                    "right_cx": int(pops.get("right_cx") or 0),
-                })
+                # The recovered crop is for this one read. Saving it made later games keep a shifted box.
+                self._restore_pop_crop()
                 log.info("pop count recovered with an adjusted crop: %s", got)
                 return got
             self._restore_pop_crop()
@@ -1923,7 +2090,7 @@ class Game:
         self._dumped = n + 1
         rect = [rect[0], rect[1], min(rect[2] + _live_px(self.cfg, 120, "x"), self.screen.w - rect[0]), rect[3]]
         img = self.screen.grab(rect)
-        texts = [self.ocr.text(v) for v in self.ocr.variants(trim_money(img))]
+        texts = [self.ocr.text(v) for v in self.ocr.variants(trim_money(img, scale=cash_scale(img, self.cfg)))]
         if n == 0:
             save_debug_image("money_strip.png", img)
             save_debug_image("money_strip.png", img, keep_prefix="after_", keep=0)
@@ -1946,9 +2113,12 @@ class Game:
             recent = int(recent)
         except (TypeError, ValueError):
             return True
-        # A clipped crop can turn $512 into $5. A purchase can also leave $12, which is a real balance.
+        # A clipped crop can turn $512 into $5. A purchase can also leave $1-$9, which is a real balance
+        # when the cleaned crop holds one digit.
         if recent >= 100 and 0 < value < 10 and str(int(recent)).startswith(str(int(value))):
-            return False
+            crop = getattr(self, "_last_cash_crop", None)
+            if crop is None or not cash_crop_has_one_digit(crop, scale=cash_scale(crop, self.cfg)):
+                return False
         if recent > 0 and value > max(recent * 8, recent + 50000):
             return False
         return True
@@ -1996,9 +2166,51 @@ class Game:
             still = False
         return not still
 
+    def _cash_scale(self):
+        return cash_scale(cfg=self.cfg)
+
+    def _read_money_clean(self, ceiling=None, rect=None, tries=3):
+        """Read cash from the crop with the banana painted out. This is the first look."""
+        if rect is None:
+            rect = (self.cfg.get("regions") or {}).get("money")
+        if rect is None:
+            return None
+        seen = Counter()
+        scale = self._cash_scale()
+        for _ in range(tries):
+            img = self.screen.grab(rect)
+            self._last_cash_crop = img
+            raw_texts = [self.ocr.text(v) for v in self.ocr.variants(img)]
+            cut = cash_without_banana(img, scale=scale)
+            cut_texts = [self.ocr.text(v) for v in self.ocr.variants(cut)]
+            raw_votes = cash_votes_from_texts(raw_texts)
+            cut_votes = cash_votes_from_texts(cut_texts)
+            raw_top = Counter(v for v, _wt in raw_votes).most_common(1)
+            cut_top = Counter(v for v, _wt in cut_votes).most_common(1)
+            chosen = cut_votes
+            if cut_top and raw_top:
+                cut_val, raw_val = int(cut_top[0][0]), int(raw_top[0][0])
+                # The banana shine is an extra digit on the raw crop. Keep the cut reading then.
+                if not (len(str(raw_val)) == len(str(cut_val)) + 1 and str(raw_val).startswith(str(cut_val))):
+                    if len(cut_votes) < 2 and len(raw_votes) >= 2:
+                        chosen = raw_votes
+            elif not cut_top and raw_top:
+                chosen = raw_votes
+            for val, wt in chosen:
+                if ceiling is not None and val > ceiling:
+                    continue
+                seen[val] += wt
+            top = seen.most_common(2)
+            if top and top[0][1] >= 2 and (len(top) == 1 or top[0][1] > top[1][1]):
+                return top[0][0]
+            self.sleep(0.1)
+        return None
+
     def _read_money_plain(self, ceiling=None, rect=None, tries=4):
         kept_over = getattr(self, "last_over", None)
-        value = self._read_number("money", parse_int, tries=tries, ceiling=ceiling, votes=money_votes, rect=rect)
+        value = self._read_money_clean(ceiling=ceiling, rect=rect, tries=max(2, tries - 1))
+        if value is None:
+            value = self._read_number("money", parse_int, tries=tries, ceiling=ceiling, votes=money_votes, rect=rect)
         if value is None and getattr(self, "last_over", None) is None and kept_over is not None:
             self.last_over = kept_over
         return value
@@ -2489,7 +2701,42 @@ class Game:
             log.info("defeat screen: confirming restart at (%s, %s)", confirm[0], confirm[1])
             with actions.doing("confirm restart"):
                 self.click(confirm[0], confirm[1])
+        try:
+            still = self.state()
+        except Exception:
+            still = None
+        if still == "defeat":
+            self._restart_again()
         self._wait_fresh_game()
+
+    def _restart_again(self):
+        """The first Restart click on the Defeat screen sometimes misses. Click it once more."""
+        found = None
+        try:
+            found = self.defeat_restart_at()
+        except Exception:
+            found = None
+        if found is None:
+            seq = (self.cfg.get("reset") or {}).get("defeat") or [{}]
+            found = (int(seq[0].get("x", 0)), int(seq[0].get("y", 0)))
+        log.info("defeat screen: Restart click did not leave the screen - clicking again at (%s, %s)", found[0], found[1])
+        with actions.doing("defeat restart again"):
+            self.click(found[0], found[1])
+        self.sleep(1.2)
+        confirm = None
+        try:
+            confirm = self.restart_confirm_at()
+        except Exception:
+            confirm = None
+        if confirm is None:
+            seq = (self.cfg.get("reset") or {}).get("defeat") or []
+            if len(seq) > 1:
+                confirm = (int(seq[1]["x"]), int(seq[1]["y"]))
+        if confirm is not None:
+            log.info("defeat screen: confirming restart again at (%s, %s)", confirm[0], confirm[1])
+            with actions.doing("confirm restart again"):
+                self.click(confirm[0], confirm[1])
+            self.sleep(1.2)
 
     def _colored_squares(self, frame, lo, hi, y0f, y1f, min_frac, max_frac):
         """Centers of roughly square saturated buttons in a horizontal band of `frame`."""

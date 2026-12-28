@@ -268,6 +268,18 @@ class RealEnv(BaseEnv):
                 except TypeError:
                     val = reader(ceiling=before + 300)
                 g.dump_money(str(val))
+                # A purchase that leaves the same balance is suspect: the counter may have missed the drop.
+                if int(val) == int(before):
+                    g.sleep(0.4)
+                    try:
+                        again = reader(ceiling=before + 300)
+                    except TypeError:
+                        again = reader()
+                    except GameStateError:
+                        again = None
+                    if again is not None and abs(int(again) - int(before)) > 5:
+                        log.info("cash stayed at $%d after a purchase - second look is $%d", val, again)
+                        val = again
                 return val
             except GameStateError as e:
                 overs.append(getattr(e, "over", None))
@@ -403,6 +415,57 @@ class RealEnv(BaseEnv):
             log.info("targeting: pressed Tab on %d %s tower(s) (first switch of this run)", done, self.model.name(t))
         return done
 
+    def _learned_price_ok(self, tw, path, price):
+        """A learned upgrade price must not sit below the previous tier of the same path, or under the tier-5 floor."""
+        try:
+            price = int(price)
+        except (TypeError, ValueError):
+            return False
+        if price <= 0:
+            return False
+        tier = int(tw.tiers[path]) + 1
+        if tier >= 5 and price < int(getattr(self.model, "tier5_min", 14000) or 14000):
+            return False
+        if tier >= 2:
+            prev = self.k.upg_cost.get(self.model.ukey(tw.t, path, tier - 1))
+            if prev is not None and price < int(prev):
+                return False
+        return True
+
+    def _panel_belongs_to(self, slot):
+        """True when the open panel looks like this slot's tower. Unknown reads are left as belonging."""
+        tw = next((w for w in self.model.towers if w.slot == slot), None)
+        if tw is None:
+            return False
+        reader = getattr(self.game, "read_upgrade_prices", None)
+        if reader is None or not self.model.table_knows(tw.t):
+            return True
+        try:
+            prices = reader()
+        except Exception:
+            return True
+        if not prices:
+            return True
+        name = self.model.name(tw.t)
+        mult = self.model.cost_mult
+        matched = 0
+        for q, price in prices.items():
+            if price_table.plausible_tiers(name, q, price, mult) or price_table.tiers_matching(name, q, price, mult):
+                matched += 1
+        return matched > 0
+
+    def _pop_count_possible(self, pops):
+        """A single tower cannot have popped millions by the round just played."""
+        try:
+            pops = int(pops)
+        except (TypeError, ValueError):
+            return False
+        if pops < 0:
+            return False
+        rnd = int(getattr(self, "rounds_done", 0) or 0) + 1
+        # Round 39 on this map totals about 11,300 pops across the board. One tower with far more than that is a misread.
+        return pops <= max(20000, rnd * 4000)
+
     def _read_pops(self, slot):
         g = self.game
         g.clear_placement()
@@ -446,6 +509,17 @@ class RealEnv(BaseEnv):
             tw = next((w for w in self.model.towers if w.slot == slot), None)
             tower = self.model.name(tw.t) if tw is not None else None
             pops = g.read_pops(debug_dir=dbg, tower=tower)
+            if pops is not None and not self._panel_belongs_to(slot):
+                log.warning("pop read on slot %s: the open panel is not this tower's - reading again", slot)
+                g.ensure_closed()
+                if self._select_tower(slot, wait=1.0):
+                    pops = g.read_pops(debug_dir=dbg, tower=tower)
+                    if pops is not None and not self._panel_belongs_to(slot):
+                        pops = None
+            if pops is not None and not self._pop_count_possible(pops):
+                log.warning("pop count %s on slot %s is impossible for round %s - ignored",
+                            pops, slot, getattr(self, "rounds_done", "?"))
+                pops = None
             if pops is None and end_review:
                 self.pops_recovery_used = True
                 recovery = "other side / wider crop"
@@ -851,12 +925,43 @@ class RealEnv(BaseEnv):
             return self.money
         return self._set_bank(agreed)
 
+    def _round_can_pay(self):
+        """Upper bound on cash a single round can add: end-of-round pay plus a generous pop payout."""
+        rnd = int(getattr(self, "rounds_done", 0) or getattr(self, "hud_round", 0) or 0)
+        return max(2500, 400 + rnd * 80 + 8000)
+
+    def _end_round_cash_suspect(self, old, new):
+        """True when an end-of-round reading jumped by more than that round can pay, or gained a trailing digit."""
+        try:
+            old, new = int(old), int(new)
+        except (TypeError, ValueError):
+            return False
+        if new <= old:
+            return False
+        if _banana_digit(old, new):
+            return True
+        return (new - old) > self._round_can_pay()
+
     def _confirmed_money(self, fallback):
         """The balance the next buys are planned on. `fallback` is the end-of-round read; a fresh look drops a high misread."""
+        old = int(getattr(self, "money", 0) or 0)
         try:
-            self.money = int(fallback)
+            got = int(fallback)
         except (TypeError, ValueError):
-            pass
+            got = old
+        if self._end_round_cash_suspect(old, got):
+            log.info("end-of-round cash $%d -> $%d is more than this round can pay - reading again", old, got)
+            again = None
+            try:
+                again = self.game.read_money()
+            except Exception:
+                again = None
+            if again is not None and not self._end_round_cash_suspect(old, int(again)):
+                got = int(again)
+            else:
+                log.info("end-of-round cash $%d was not confirmed (read %s) - keeping $%d", got, again, old)
+                got = old
+        self.money = got
         return self.sync_bank()
 
     def _place(self, t, slot):
@@ -1015,7 +1120,7 @@ class RealEnv(BaseEnv):
         sx, sy = screen_scale(getattr(self, "cfg", None) or {})
         offsets = getattr(self, "SPACE_RETRY_OFFSETS", RealEnv.SPACE_RETRY_OFFSETS)
         return tuple((int(round(dx * sx)), int(round(dy * sy))) for dx, dy in offsets)
-    PLACE_NEAR_TRIES = 30          # a refused placement keeps trying the nearest valid cells until this many clicks
+    PLACE_NEAR_TRIES = 12          # a refused placement keeps trying the nearest valid cells until this many clicks
 
     def _offsets_for(self, slot):
         m = self.model
@@ -1454,6 +1559,10 @@ class RealEnv(BaseEnv):
                 continue
             old = self.k.upg_cost.get(k)
             if old is None:
+                if not self._learned_price_ok(tw, q, price):
+                    log.warning("price read off the panel: %s = $%d is below the previous tier or the tier-5 floor - not saved",
+                                k, price)
+                    continue
                 self.k.upg_cost[k] = int(price)
                 self.stats["price_read"] = self.stats.get("price_read", 0) + 1
                 log.info("price read off the panel: %s = $%d", k, price)
@@ -1462,6 +1571,10 @@ class RealEnv(BaseEnv):
                 if pend.get(k) == int(price):
                     # the button said the same different price on two separate looks: the remembered one (measured from
                     # a money change, which income or a lagging counter can skew) is the wrong one
+                    if not self._learned_price_ok(tw, q, price):
+                        log.warning("price corrected: %s = $%d is below the previous tier or the tier-5 floor - not saved",
+                                    k, price)
+                        continue
                     self.k.upg_cost[k] = int(price)
                     pend.pop(k, None)
                     self.stats["price_fixed"] = self.stats.get("price_fixed", 0) + 1

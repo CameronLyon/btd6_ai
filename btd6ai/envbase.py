@@ -57,6 +57,21 @@ class BaseEnv:
         """Try to upgrade `tw` along `path`. Return (ok, money_after)."""
         raise NotImplementedError
 
+    def _cash_drop_consistent(self, before, after, cost):
+        """True when both cash readings agree with a real spend. Extra-digit jumps are not a price."""
+        try:
+            before, after, cost = int(before), int(after), int(cost)
+        except (TypeError, ValueError):
+            return False
+        if cost <= 0 or after > before:
+            return False
+        b, a = str(before), str(after)
+        if len(b) == len(a) + 1 and b.startswith(a):
+            return False
+        if len(a) == len(b) + 1 and a.startswith(b):
+            return False
+        return True
+
     def _merge(self, donor, recipient, path):
         """Merge the donor Beast Handler's beast on `path` into the recipient's. Return True if the game did it."""
         return False
@@ -219,6 +234,8 @@ class BaseEnv:
                 panel = getattr(self, "last_upgrade_price", None)
                 if panel:
                     cost = panel
+                elif not self._cash_drop_consistent(before, after, cost):
+                    cost = 0
                 self.model.apply_upgrade_ok(tw, p, cost)
                 self._adopt_panel_tiers(tw)
                 self.stats["upg_ok"] += 1
@@ -262,6 +279,20 @@ class BaseEnv:
             if tw.pops is not None and (v < tw.pops or v > 10 * tw.pops + 3000):
                 samples.append(self.model.tower_facts(tw, self.rounds_done))
                 continue          # counters only go up; anything else is a misread
+            same = [other for other in self.model.towers
+                    if other is not tw and other.pops is not None and int(other.pops) == int(v) and int(v) != 0]
+            if same:
+                log.warning("slot %d read the same pop count %d as slot %d - closing the panel and reading again",
+                            tw.slot, v, same[0].slot)
+                closer = getattr(getattr(self, "game", None), "ensure_closed", None)
+                if closer is not None:
+                    closer()
+                try:
+                    again = self._read_pops(tw.slot)
+                except GameStateError:
+                    again = None
+                if again is not None:
+                    v = again
             tw.pops, tw.pops_spent = v, tw.spent
             tw.pops_round = self.rounds_done + (1 if self.lives <= 0 else 0)    # the round we lost counts too
             samples.append(self.model.tower_facts(tw, self.rounds_done))
@@ -552,6 +583,8 @@ class BaseEnv:
                     panel = getattr(self, "last_upgrade_price", None)    # what the button itself said, if it was read
                     if panel:
                         cost = panel
+                    elif not self._cash_drop_consistent(before, after, cost):
+                        cost = 0
                     tw.sel_fails = 0
                     m.apply_upgrade_ok(tw, p, cost)
                     self._adopt_panel_tiers(tw)

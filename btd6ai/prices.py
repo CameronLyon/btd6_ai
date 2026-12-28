@@ -8,7 +8,7 @@ upgrade button (read off the open panel) still wins when it disagrees, because i
 Format: TABLE[tower] = (base_medium, base_hard, {(path, tier): (medium, hard or None)}); path is 0-based (top = 0), tier 1-5.
 Hard is the wiki's own Hard column (the game rounds from internal costs, so it is sometimes $5 off round5(medium x 1.08));
 None = only the Medium price is known, Hard is then derived. Other difficulties: round5(medium x multiplier).
-Towers/entries not listed (some Wizard, Skywarden, Village tier-5 prices) are simply not seeded: the bot learns those as before.
+Towers/entries not listed (some Village tier-5 prices) are simply not seeded: the bot learns those as before.
 """
 import math
 
@@ -146,11 +146,14 @@ TABLE = {
         (2, 1): (150, None), (2, 2): (650, None), (2, 3): (1100, None), (2, 4): (3000, None), (2, 5): (48000, None),
     }),
     "wizard_monkey": (250, 270, {
-        (0, 1): (175, 190), (0, 2): (450, 485), (0, 3): (1450, 1565), (0, 4): (10000, 10800), (1, 1): (300, 325),
-        (1, 2): (800, 865), (2, 1): (300, 325), (2, 2): (300, 325),
+        (0, 1): (175, 190), (0, 2): (450, 485), (0, 3): (1450, 1565), (0, 4): (10000, 10800), (0, 5): (32000, 34560),
+        (1, 1): (300, 325), (1, 2): (800, 865), (1, 3): (3300, 3565), (1, 4): (6000, 6480), (1, 5): (50000, 54000),
+        (2, 1): (300, 325), (2, 2): (300, 325), (2, 3): (1300, 1405), (2, 4): (3000, 3240), (2, 5): (26500, 28620),
     }),
     "skywarden": (205, 220, {
-        (2, 2): (250, 270),
+        (0, 1): (140, 150), (0, 2): (175, 190), (0, 3): (1200, 1295), (0, 4): (3000, 3240), (0, 5): (19000, 20520),
+        (1, 1): (175, 190), (1, 2): (275, 295), (1, 3): (2500, 2700), (1, 4): (3500, 3780), (1, 5): (32000, 34560),
+        (2, 1): (150, 160), (2, 2): (250, 270), (2, 3): (1500, 1620), (2, 4): (3900, 4210), (2, 5): (20000, 21600),
     }),
 }
 
