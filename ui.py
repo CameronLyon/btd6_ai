@@ -9,10 +9,11 @@ window is open. Training runs on a background thread so the panel keeps drawing;
 network still gets the CPU. The window only reads a small status file. The saving-up note is in this window too;
 training does not open a second one.
 
-Seven tabs:
+Eight tabs:
   Main         what this map's brain is doing, and the knobs (map, mode, default brain, exploration)
   Map          standalone: a still of the map and a sweep. Distributed: the server map, alignment, and assigned sweeps
   Algorithm    a web of the network: darker circles and wires are the nodes firing on this decision
+  Mod          checkboxes for the BTD6 mods the trainer can work with
   Server       the shared-brain link, this PC's device id, and the remote controls
   Troubleshooting  where the trainer is reading the screen, last-game tower data, and warnings
   Terminal     the trainer's own log, with errors and warnings marked
@@ -364,6 +365,7 @@ class Panel(tk.Tk):
         self.main = tk.Frame(self.nb, bg=BG)
         self.maptab = tk.Frame(self.nb, bg=BG)
         self.algo = tk.Frame(self.nb, bg=BG)
+        self.modtab = tk.Frame(self.nb, bg=BG)
         self.server = tk.Frame(self.nb, bg=BG)
         self.trouble = tk.Frame(self.nb, bg=BG)
         self.term = tk.Frame(self.nb, bg=BG)
@@ -371,6 +373,7 @@ class Panel(tk.Tk):
         self.nb.add(self.main, text="  Main  ")
         self.nb.add(self.maptab, text="  Map  ")
         self.nb.add(self.algo, text="  Algorithm  ")
+        self.nb.add(self.modtab, text="  Mod  ")
         self.nb.add(self.server, text="  Server  ")
         self.nb.add(self.trouble, text="  Troubleshooting  ")
         self.nb.add(self.term, text="  Terminal  ")
@@ -378,6 +381,7 @@ class Panel(tk.Tk):
         self._build_main()
         self._build_map()
         self._build_algo()
+        self._build_mod()
         self._build_server()
         self._build_trouble()
         self._build_term()
@@ -541,14 +545,6 @@ class Panel(tk.Tk):
         self.hero_note = tk.Label(card, text="", bg=PANEL, fg=MUTED, font=("Segoe UI", 10), wraplength=420, justify="left")
         self.hero_note.pack(anchor="w", pady=(0, 10))
 
-        tk.Label(card, text="Fast forward mod", bg=PANEL, fg=TEXT, font=("Segoe UI", 12, "bold")).pack(anchor="w")
-        self.ff_mod_on = tk.BooleanVar(value=self._launch_ff_mod())
-        tk.Checkbutton(card, text="Fast forward mod", variable=self.ff_mod_on, command=self._save_launch_mode,
-                       bg=PANEL, fg=TEXT, selectcolor="#2c3548", activebackground=PANEL, activeforeground=TEXT,
-                       font=("Segoe UI", 9)).pack(anchor="w")
-        tk.Label(card, text="Presses F1 at the beginning of every game so the fast-forward mod is on. F1 is a toggle, so it is sent when the trainer starts, after a map switch, and after a win.",
-                 bg=PANEL, fg=MUTED, font=("Segoe UI", 10), wraplength=420, justify="left").pack(anchor="w", pady=(0, 10))
-
         buttons = tk.Frame(card, bg=PANEL)
         buttons.pack(anchor="w")
         self.start_btn = self._button(buttons, "Start training", self._start)
@@ -557,8 +553,38 @@ class Panel(tk.Tk):
         self.stop_btn.pack(side="left", padx=(0, 6))
         self.pause_btn = self._button(buttons, "Pause", self._toggle_pause)
         self.pause_btn.pack(side="left")
-        tk.Label(card, text="Start runs the trainer in this window. Stop saves the brain after the current action. The server link is on the Server tab.",
+        tk.Label(card, text="Start runs the trainer in this window. Stop saves the brain after the current action. Mods are on the Mod tab. The server link is on the Server tab.",
                  bg=PANEL, fg=MUTED, font=("Segoe UI", 10), wraplength=420, justify="left").pack(anchor="w", pady=(8, 0))
+
+    def _mod_check(self, parent, title, mod_name, description, variable):
+        card = tk.Frame(parent, bg=PANEL, padx=16, pady=14)
+        card.pack(fill="x", pady=(0, 12))
+        tk.Label(card, text=title, bg=PANEL, fg=TEXT, font=("Segoe UI", 12, "bold")).pack(anchor="w")
+        tk.Checkbutton(card, text=title, variable=variable, command=self._save_launch_mode,
+                       bg=PANEL, fg=TEXT, selectcolor="#2c3548", activebackground=PANEL, activeforeground=TEXT,
+                       font=("Segoe UI", 10)).pack(anchor="w", pady=(4, 2))
+        tk.Label(card, text="Mod name: %s" % mod_name, bg=PANEL, fg=ACCENT, font=("Segoe UI", 10)).pack(anchor="w")
+        tk.Label(card, text=description, bg=PANEL, fg=MUTED, font=("Segoe UI", 10),
+                 wraplength=820, justify="left").pack(anchor="w", pady=(4, 0))
+
+    def _build_mod(self):
+        head = tk.Frame(self.modtab, bg=BG)
+        head.pack(fill="x", padx=12, pady=(12, 4))
+        tk.Label(head, text="Mod", bg=BG, fg=TEXT, font=("Segoe UI", 16, "bold")).pack(side="left")
+        tk.Label(self.modtab, text="Turn a box on when that BTD6 mod is installed. Each setting applies the next time training starts.",
+                 bg=BG, fg=MUTED, font=("Segoe UI", 10), wraplength=980, justify="left").pack(anchor="w", padx=14, pady=(0, 10))
+        body = tk.Frame(self.modtab, bg=BG)
+        body.pack(fill="both", expand=True, padx=12, pady=4)
+        self.ff_mod_on = tk.BooleanVar(value=self._launch_ff_mod())
+        self.auto_ability_on = tk.BooleanVar(value=self._launch_auto_ability())
+        self._mod_check(
+            body, "Fast Forward", "Faster Forward",
+            "Presses F1 whenever a new game is made, excluding restarts. F1 is a toggle, so it is sent when the trainer starts, after a map switch, and after a win.",
+            self.ff_mod_on)
+        self._mod_check(
+            body, "Auto Ability", "AutoAbilityMod",
+            "The bot stops pressing ability number keys. AutoAbilityMod clicks ready abilities. Enable the towers and heroes you want in that mod's settings. If an ability asks for a tower, the bot still clicks one.",
+            self.auto_ability_on)
 
     def _build_server(self):
         """Connection details and the five remote controls. The trainer token is never shown."""
@@ -828,6 +854,9 @@ class Panel(tk.Tk):
     def _launch_ff_mod(self):
         return bool(self._launch_mode().get("fast_forward_mod"))
 
+    def _launch_auto_ability(self):
+        return bool(self._launch_mode().get("auto_ability_mod"))
+
     def _save_launch_mode(self):
         folder = os.path.join(self.runs, "_ui")
         os.makedirs(folder, exist_ok=True)
@@ -835,6 +864,7 @@ class Panel(tk.Tk):
         data = self._launch_mode()
         data["distributed"] = bool(self.dist_on.get()) if hasattr(self, "dist_on") else bool(data.get("distributed"))
         data["fast_forward_mod"] = bool(self.ff_mod_on.get()) if hasattr(self, "ff_mod_on") else bool(data.get("fast_forward_mod"))
+        data["auto_ability_mod"] = bool(self.auto_ability_on.get()) if hasattr(self, "auto_ability_on") else bool(data.get("auto_ability_mod"))
         tmp = path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as fh:
             json.dump(data, fh)

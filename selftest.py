@@ -1816,6 +1816,79 @@ def target_abilities_get_a_target():
 
 
 @test
+def auto_ability_mod_leaves_the_number_keys_alone():
+    from btd6ai import real_env
+
+    class AbilityGame(FakeGame):
+        pressed = []
+
+        def key(self, k):
+            if k in "1234567890" and len(k) == 1:
+                if self.screen == "running":
+                    self.pressed.append(k)
+                return
+            return FakeGame.key(self, k)
+
+    cfg = make_cfg()
+    cfg["abilities"] = {"enabled": True, "keys": ["1", "2", "3"], "interval": 0.0, "gap": 0.0, "from_round": 1}
+    cfg["game"]["auto_ability_mod"] = True
+    env = real_env.RealEnv(cfg, Knowledge(None), np.random.default_rng(0))
+    env.game = AbilityGame(cfg)
+    env.game.pressed = []
+    env.game.new_game()
+    env.rounds_done = 0
+    res = env._play_round()
+    assert res["status"] == "ok"
+    assert env.game.pressed == [], env.game.pressed
+
+
+@test
+def auto_ability_mod_still_aims_a_waiting_target():
+    """AutoAbilityMod clicks the ability. Take Aim still waits for a tower, so the bot must click one."""
+    from btd6ai import real_env
+
+    class AimGame(FakeGame):
+        def __init__(self, cfg, calib_dir="calibration", stop_check=None):
+            super().__init__(cfg, calib_dir, stop_check)
+            self.aim, self.hits, self.cancels, self.keys = False, [], 0, []
+
+        def key(self, k):
+            self.keys.append(k)
+
+        def placing_visible(self, frame=None):
+            return self.aim
+
+        def click(self, x=None, y=None, button="left"):
+            if self.aim:
+                self.aim = False
+                self.hits.append((x, y))
+
+        def cancel_placement(self):
+            self.aim = False
+            self.cancels += 1
+
+        def sleep(self, secs):
+            pass
+
+    cfg = make_cfg()
+    cfg["game"]["auto_ability_mod"] = True
+    env = real_env.RealEnv(cfg, Knowledge(None), np.random.default_rng(0))
+    env.game = AimGame(cfg)
+    m = env.model
+    m.apply_place_ok(0, 0, 200)
+    m.apply_place_ok(1, 1, 315)
+    m.towers[0].pops, m.towers[1].pops = 100, 900
+    env.game.aim = True
+    env._fire_abilities({"keys": ["1", "2"], "gap": 0.0})
+    assert env.game.keys == [], env.game.keys
+    assert env.game.hits == [tuple(m.slots[1])] and not env.game.aim, env.game.hits
+    env.game.aim = True
+    env._maybe_aim_mod_target()
+    assert env.game.hits[-1] == tuple(m.slots[0]), env.game.hits
+    assert not env.game.aim
+
+
+@test
 def reward_splash_is_clicked_through_before_the_victory_card():
     from btd6ai import real_env
     from btd6ai.game_io import is_reward_splash

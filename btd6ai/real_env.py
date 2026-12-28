@@ -99,6 +99,19 @@ class RealEnv(BaseEnv):
     def _fast_forward_mod_on(self):
         return bool((self.cfg.get("game") or {}).get("fast_forward_mod"))
 
+    def _auto_ability_mod_on(self):
+        cfg = getattr(self, "cfg", None) or {}
+        return bool((cfg.get("game") or {}).get("auto_ability_mod"))
+
+    def _maybe_aim_mod_target(self):
+        """If AutoAbilityMod left an ability waiting for a tower, click one before the next action."""
+        if not self._auto_ability_mod_on():
+            return
+        g = getattr(self, "game", None)
+        visible = getattr(g, "placing_visible", None) if g is not None else None
+        if visible is not None and visible() is True:
+            self._aim_ability()
+
     def _maybe_fast_forward_mod(self):
         """Press F1 only when the mod would otherwise be off: trainer boot, map switch, or after a win.
 
@@ -847,6 +860,7 @@ class RealEnv(BaseEnv):
         return self.sync_bank()
 
     def _place(self, t, slot):
+        self._maybe_aim_mod_target()
         self._place_tag = "%s_slot%d" % (self.cfg["towers"][t]["name"], slot) if self.cfg["towers"][t].get("big") else None
         tcfg = self.cfg["towers"][t]
         if tcfg.get("water"):
@@ -1253,6 +1267,7 @@ class RealEnv(BaseEnv):
             pass          # a picture must never cost a placement
 
     def _upgrade(self, tw, path):
+        self._maybe_aim_mod_target()
         g = self.game
         self.cash_short = False
         self.blameless_fail = False
@@ -1512,6 +1527,7 @@ class RealEnv(BaseEnv):
         The game shows the same red X as for a tower on the cursor while it waits for that click, so the X going away
         again means the merge went through."""
         g = self.game
+        self._maybe_aim_mod_target()
         g.clear_placement()
         x, y = self._point(donor.slot)
         rx, ry = self._point(recipient.slot)
@@ -1565,8 +1581,16 @@ class RealEnv(BaseEnv):
             logging.getLogger("env").warning("could not move the mouse onto the farm: %s", e)
 
     def _fire_abilities(self, ab):
-        """Press the ability hotkeys (1..0). Abilities that are cooling down, or don't exist, ignore the key."""
+        """Press the ability hotkeys (1..0). Abilities that are cooling down, or don't exist, ignore the key.
+        AutoAbilityMod already clicks those buttons, so this only finishes a target the mod left waiting."""
         g = self.game
+        if self._auto_ability_mod_on():
+            if not getattr(self, "_ab_logged", False):
+                self._ab_logged = True
+                logging.getLogger("env").info("abilities: AutoAbilityMod is on, number keys stay unused")
+            if g.placing_visible() is True:
+                self._aim_ability()
+            return
         if not getattr(self, "_ab_logged", False):
             self._ab_logged = True
             logging.getLogger("env").info("abilities: pressing %s every %.0fs while a round runs",
@@ -1640,6 +1664,7 @@ class RealEnv(BaseEnv):
         g = self.game
         tm = self.tm
         gc = self.cfg["game"]
+        self._maybe_aim_mod_target()
         g.clear_placement()
         self._retry_aim_locks()
         if not self._cont_started:
@@ -1652,7 +1677,8 @@ class RealEnv(BaseEnv):
         first = int(gc.get("first_round", 1))
         last = int(gc.get("last_round", first + gc["max_round"] - 1))
         ab = self.cfg.get("abilities") or {}
-        ab_on = bool(ab.get("enabled")) and bool(ab.get("keys")) and self.rounds_done + 1 >= ab.get("from_round", 1)
+        ab_on = ((self._auto_ability_mod_on() or (bool(ab.get("enabled")) and bool(ab.get("keys"))))
+                 and self.rounds_done + 1 >= ab.get("from_round", 1))
         ab_last = last_read = hover_last = 0.0
         t0 = time.time()
         idle_hits = 0
@@ -1684,7 +1710,10 @@ class RealEnv(BaseEnv):
                 log.info("Apopalypse: the Play button is showing again - pressing it")
                 g.press_start()
                 idle_hits = 0
-            if ab_on and st != "idle" and time.time() - ab_last >= ab.get("interval", 4.0):
+            if st != "idle" and self._auto_ability_mod_on():
+                if g.placing_visible() is True:
+                    self._aim_ability()
+            elif ab_on and st != "idle" and time.time() - ab_last >= ab.get("interval", 4.0):
                 self._fire_abilities(ab)
                 ab_last = time.time()
             if st != "idle" and time.time() - hover_last >= 0.5:
@@ -1788,6 +1817,7 @@ class RealEnv(BaseEnv):
         tm = self.tm
         if self.cfg["game"].get("continuous"):
             return self._play_continuous()
+        self._maybe_aim_mod_target()
         g.clear_placement()
         if self._retry_aim_locks():
             g.clear_placement()
@@ -1800,7 +1830,8 @@ class RealEnv(BaseEnv):
 
         last_round = (self.rounds_done + 1) >= self.cfg["game"]["max_round"]
         ab = self.cfg.get("abilities") or {}
-        ab_on = bool(ab.get("enabled")) and bool(ab.get("keys")) and (self.rounds_done + 1) >= ab.get("from_round", 1)
+        ab_on = ((self._auto_ability_mod_on() or (bool(ab.get("enabled")) and bool(ab.get("keys"))))
+                 and (self.rounds_done + 1) >= ab.get("from_round", 1))
         ab_last = hover_last = 0.0
         t0 = time.time()
         idle_hits = 0
@@ -1835,7 +1866,10 @@ class RealEnv(BaseEnv):
             # seconds behind the splash. So on the last round an 'idle' look must persist much longer to count.
             if idle_hits >= tm["idle_confirm"] * (15 if last_round else 1):
                 break
-            if ab_on and st != "idle" and time.time() - ab_last >= ab.get("interval", 4.0):
+            if st != "idle" and self._auto_ability_mod_on():
+                if g.placing_visible() is True:
+                    self._aim_ability()
+            elif ab_on and st != "idle" and time.time() - ab_last >= ab.get("interval", 4.0):
                 self._fire_abilities(ab)
                 ab_last = time.time()
             if st != "idle" and time.time() - hover_last >= 0.5:

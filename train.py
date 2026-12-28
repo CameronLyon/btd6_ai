@@ -93,6 +93,13 @@ def _fast_forward_mod_requested(args, cfg):
     return bool((cfg.get("game") or {}).get("fast_forward_mod"))
 
 
+def _auto_ability_mod_requested(args, cfg):
+    data = _launch_mode(getattr(args, "runs", "runs"))
+    if "auto_ability_mod" in data:
+        return bool(data.get("auto_ability_mod"))
+    return bool((cfg.get("game") or {}).get("auto_ability_mod"))
+
+
 def _map_switched_flag(runs):
     return os.path.join(runs, "_ui", "map_switched")
 
@@ -702,6 +709,7 @@ def train_session(args, cfg, stop, deadline, stage, completed=()):
     run_name = cfg["run_name"] + ("_sim" if args.sim else "")
     distributed = _distributed_requested(args, cfg)
     cfg.setdefault("game", {})["fast_forward_mod"] = _fast_forward_mod_requested(args, cfg)
+    cfg.setdefault("game", {})["auto_ability_mod"] = _auto_ability_mod_requested(args, cfg)
     flag = _map_switched_flag(args.runs)
     if os.path.isfile(flag):
         cfg["game"]["map_switched"] = True

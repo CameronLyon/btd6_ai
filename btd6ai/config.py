@@ -44,6 +44,7 @@ DEFAULT_CONFIG = {
     # Activated abilities (Snowstorm / Absolute Zero, Turbo / Perma Charge, Glue Strike, Blade Maelstrom, hero, ...).
     # BTD6 binds them to the number keys in the order they sit in the ability bar. While a round runs the bot presses
     # these keys every `interval` seconds: a key whose ability is on cooldown (or doesn't exist) does nothing.
+    # The Mod tab's Auto Ability box turns those key presses off and leaves the clicks to AutoAbilityMod.
     "abilities": {"enabled": True, "keys": ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"],
                   "interval": 4.0, "gap": 0.12, "from_round": 1},
     "timing": {
