@@ -264,7 +264,7 @@ def _two_pcs():
     base = tempfile.mkdtemp(prefix="share_")
     a = _pc(os.path.join(base, "evan"), {
         "train.py": "VALUE = 1\n", "btd6ai/rules.py": "X = 1\n", "config.json": '{"screen": {"w": 1920}}',
-        "discord_bot.json": '{"token": "SECRET"}', "runs/x/model.npz": "weights", "btd6ai/webpanel.py": "PAGE = 1\n",
+        "discord_bot.json": '{"token": "SECRET"}', "runs/x/model.npz": "weights",
         "shared_settings.json": json.dumps({"agent": {"lr": 0.0005, "gamma": 0.98}, "hero": {"name": "silas"}})})
     b = _pc(os.path.join(base, "cameron"), {"config.json": '{"screen": {"w": 2880}}', "train.py": "VALUE = 0\n"})
     shared = os.path.join(base, "cloud")
@@ -277,7 +277,7 @@ def sync_shares_code_and_settings_but_never_the_private_files():
     ra = sa.run()
     assert "train.py" in ra["pushed"] and "btd6ai/rules.py" in ra["pushed"] and "shared_settings.json" in ra["pushed"], ra
     code = os.path.join(shared, "code")
-    for private in ("config.json", "discord_bot.json", "runs", "btd6ai/webpanel.py"):
+    for private in ("config.json", "discord_bot.json", "runs"):
         assert not os.path.exists(os.path.join(code, private)), private + " must stay on its own PC"
     # Cameron's first run: his own train.py differs from the shared one and he has never synced -> kept, not overwritten
     rb = sb.run()

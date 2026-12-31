@@ -4,8 +4,7 @@
     python ui.py
     python train.py
 
-Start and Stop are on this window, and on a phone page served on this Wi-Fi while the
-window is open. Training runs on a background thread so the panel keeps drawing; the
+Start and Stop are on this window. Training runs on a background thread so the panel keeps drawing; the
 network still gets the CPU. The window only reads a small status file. The saving-up note is in this window too;
 training does not open a second one.
 
@@ -19,7 +18,6 @@ Eight tabs:
   Terminal     the trainer's own log, with errors and warnings marked
   Discord bot  starts discord_bot.py and shows the prints from that process
 
-The phone page has the trainer tabs, plus Stream (a picture of the primary screen).
 The Discord bot tab is on this window, because that is the process that starts discord_bot.py.
 """
 import atexit
@@ -284,7 +282,6 @@ class Panel(tk.Tk):
         self._discord_lines = 0
         self._train_error = None
         self._log_queue = []
-        self._web_queue = []
         self._log_lock = threading.Lock()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self._brains = []
@@ -329,7 +326,6 @@ class Panel(tk.Tk):
         self._load_saved_explore()
         self._load_saved_hero()
         self.default_box.bind("<<ComboboxSelected>>", lambda _e: self._show_default_meta())
-        self._start_web()
         self.after(200, self._tick)
         self.after(300, self._sync_idle_link)
 
@@ -399,9 +395,6 @@ class Panel(tk.Tk):
         self.map_label = tk.Label(self.main, text="No map is running.", bg=BG, fg=ACCENT,
                                   font=("Segoe UI", 11), anchor="w")
         self.map_label.pack(fill="x", padx=14)
-        self.phone = tk.Label(self.main, text="Phone page starting…", bg=BG, fg=MUTED,
-                              font=("Segoe UI", 9), anchor="w", justify="left", wraplength=980)
-        self.phone.pack(fill="x", padx=14)
         self._map_controls(self.main)
 
         stats = tk.Frame(self.main, bg=BG)
@@ -1056,7 +1049,7 @@ class Panel(tk.Tk):
         self.detail_btn = self._button(row2, "Detailed sweep", self._arm_detail)
         self.detail_btn.pack(side="left")
         self.sweep_note = tk.Label(card, text="Green is land, blue is water, red is an obstacle. "
-                                    "The same still is shown on the phone. It does not refresh until the next sweep.",
+                                    "It does not refresh until the next sweep.",
                                     bg=PANEL, fg=MUTED, font=("Segoe UI", 8), wraplength=960, justify="left")
         self.sweep_note.pack(anchor="w", padx=10, pady=(0, 8))
         self.zone_pic = tk.Label(self.maptab, bg=BG)
@@ -1531,7 +1524,6 @@ class Panel(tk.Tk):
     def _tick(self):
         try:
             livefeed.touch_heartbeat(self.runs)
-            self._drain_web_queue()
             self._drain_log_queue()
             self._refresh_brains()
             self._read_switch()
@@ -2304,48 +2296,6 @@ class Panel(tk.Tk):
     def _hard_exit(self):
         time.sleep(2.5)
         os._exit(0)
-
-    def request_start(self):
-        self.web_submit(self._start)
-
-    def request_stop(self):
-        self.web_submit(self._stop)
-
-    def request_switch(self, slug, mode_id):
-        self.web_submit(lambda: self._begin_switch(slug, mode_id, confirm=False))
-
-    def web_submit(self, fn):
-        """The phone page calls this off the Tk thread. The tick runs it on the window thread."""
-        with self._log_lock:
-            self._web_queue.append(fn)
-
-    def _drain_web_queue(self):
-        with self._log_lock:
-            jobs = self._web_queue[:]
-            self._web_queue.clear()
-        for fn in jobs:
-            try:
-                fn()
-            except Exception as exc:
-                self._append_log("phone: %s\n" % exc, "err")
-
-    def _start_web(self):
-        try:
-            from btd6ai import webpanel
-            info = webpanel.serve(self.runs, self)
-        except ImportError:                       # this PC does not use the phone page: webpanel.py is not installed
-            self.phone.configure(text="Phone page: not installed on this PC.", fg=MUTED)
-            return
-        except OSError as exc:
-            self.phone.configure(text="Phone page did not start: %s" % exc, fg=BAD)
-            self._append_log("Phone page did not start: %s\n" % exc, "err")
-            return
-        self.phone.configure(
-            text="Phone, same Wi-Fi. Type http:// exactly (not https):\n%s\nPassword: %s"
-                 % (info["url"], info["password"]))
-        self._append_log("Phone page %s\nPassword %s\nType http:// on the phone, not https. "
-                         "Leave this window open. The page stops when the window closes.\n"
-                         % (info["url"], info["password"]), "muted")
 
     def _drain_log_queue(self):
         with self._log_lock:

@@ -7396,6 +7396,15 @@ def a_closed_or_unnamed_panel_does_not_match_the_tower():
 
 
 @test
+def the_trainer_panel_does_not_serve_a_website():
+    """The server is the web page. The trainer window does not listen on the network."""
+    root = os.path.dirname(os.path.abspath(__file__))
+    assert not os.path.isfile(os.path.join(root, "btd6ai", "webpanel.py"))
+    src = open(os.path.join(root, "ui.py"), encoding="utf-8").read()
+    assert "webpanel" not in src and "_start_web" not in src and "Phone page" not in src
+
+
+@test
 def illegal_crosspaths_are_rejected():
     from btd6ai.real_env import RealEnv
     env = RealEnv.__new__(RealEnv)

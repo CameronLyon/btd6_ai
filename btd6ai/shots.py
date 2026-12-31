@@ -1,7 +1,6 @@
 """The two pictures the Discord bot shows: the game screen and the tinted map still.
 
-Copied word for word from btd6ai/webpanel.py (game_jpeg, zone_jpeg and what they use) so the bot does not need
-webpanel.py, and installing it does not turn the phone page on.
+The Discord bot captures the game screen and the tinted map still on its own.
 """
 import os
 import threading
@@ -26,7 +25,7 @@ def game_jpeg(max_age=3.0):
     """A JPEG of the primary screen, reused for max_age seconds. The bytes stay in memory.
 
     A new capture is opened on the thread that asks for it and closed afterwards. Reusing one handle
-    across the phone server's threads is what made BitBlt fail after the first few pictures."""
+    across threads is what made BitBlt fail after the first few pictures."""
     now = time.time()
     with _grab_lock:
         if _grabber["jpeg"] and now - _grabber["at"] < max_age:

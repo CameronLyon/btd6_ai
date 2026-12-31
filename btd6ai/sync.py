@@ -29,7 +29,7 @@ log = logging.getLogger("sync")
 
 SHARE = ("*.py", "btd6ai/*.py", "btd6ai/assets/*", "btd6ai/testdata/*", "btd6ai/testdata/shared/*", "maps/*.canon.json",
          "maps/*.canon.jpg", "shared_settings.json", "requirements.txt", "README.md", "START_HERE.md", "btd6ai/README.md")
-NOT_SHARED = ("scan5.py", "btd6ai/webpanel.py", "*.pyc", "__pycache__/*", "*/__pycache__/*", "*.tmp", "*conflicted copy*")
+NOT_SHARED = ("scan5.py", "*.pyc", "__pycache__/*", "*/__pycache__/*", "*.tmp", "*conflicted copy*")
 JSON_MERGE = ("shared_settings.json",)
 MANIFEST = "MANIFEST.json"
 LOCAL_DIR = ".sync"

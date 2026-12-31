@@ -108,7 +108,7 @@ def _read_json(path):
 def begin_session(runs_dir):
     """Mark a new training session and remember how long each log already is.
 
-    The panel and the phone page show only lines written after this, and they ignore
+    The panel shows only lines written after this, and it ignores
     status left over from the previous session.
     """
     cuts = {}
