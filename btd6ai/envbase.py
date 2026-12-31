@@ -280,7 +280,7 @@ class BaseEnv:
                 samples.append(self.model.tower_facts(tw, self.rounds_done))
                 continue          # counters only go up; anything else is a misread
             same = [other for other in self.model.towers
-                    if other is not tw and other.pops is not None and int(other.pops) == int(v) and int(v) != 0]
+                    if other is not tw and other.pops is not None and int(other.pops) == int(v) and int(v) >= 100]
             if same:
                 log.warning("slot %d read the same pop count %d as slot %d - closing the panel and reading again",
                             tw.slot, v, same[0].slot)
@@ -291,8 +291,14 @@ class BaseEnv:
                     again = self._read_pops(tw.slot)
                 except GameStateError:
                     again = None
-                if again is not None:
+                if again is not None and int(again) != int(v):
                     v = again
+                elif again is None or int(again) == int(v):
+                    log.warning("slot %d still matches slot %d at %d pops - leaving the count unknown",
+                                tw.slot, same[0].slot, v)
+                    tw.pops = None
+                    samples.append(self.model.tower_facts(tw, self.rounds_done))
+                    continue
             tw.pops, tw.pops_spent = v, tw.spent
             tw.pops_round = self.rounds_done + (1 if self.lives <= 0 else 0)    # the round we lost counts too
             samples.append(self.model.tower_facts(tw, self.rounds_done))

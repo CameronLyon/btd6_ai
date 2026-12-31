@@ -361,7 +361,7 @@ _MONEY_DIGITS_X = {
     "16:10": (2880, 576),
     "4:3": (1920, 364),
 }
-LARGE_CASH_RISE = 50000
+LARGE_CASH_RISE = 15000
 
 
 def leading_dollar_suspect(old, new):
@@ -392,6 +392,36 @@ def large_cash_rise(old, new):
         return int(new) > int(old) + LARGE_CASH_RISE
     except (TypeError, ValueError):
         return False
+
+
+def extra_digit_cash(old, new):
+    """True when `new` looks like `old` with one extra digit.
+
+    630 -> 6302 keeps the old digits and adds one. 529 -> 55550 is a larger jump and is
+    caught by the rise check. A real 999 -> 1000 adds a digit too, so the caller confirms.
+    """
+    try:
+        before, after = str(int(old)), str(int(new))
+        old_n, new_n = int(old), int(new)
+    except (TypeError, ValueError):
+        return False
+    if old_n <= 0 or new_n <= old_n:
+        return False
+    if len(after) != len(before) + 1:
+        return False
+    if after.startswith(before) or after.endswith(before):
+        return True
+    # One inserted digit: the old digits stay in order inside the new reading.
+    i = 0
+    for ch in after:
+        if i < len(before) and ch == before[i]:
+            i += 1
+    return i == len(before)
+
+
+def cash_jump_suspect(old, new):
+    """A cash look the trainer must confirm before it is logged."""
+    return leading_dollar_suspect(old, new) or large_cash_rise(old, new) or extra_digit_cash(old, new)
 
 
 def cash_reads_agree(a, b):
@@ -1364,6 +1394,139 @@ def targeting_from_frame(frame, cfg, ocr):
     return None
 
 
+def ability_hide_at(frame):
+    """Center of the blue down-arrow that hides the ability bar, or None.
+
+    The button sits at the bottom left and only appears once an ability is ready.
+    An up-arrow means the bar is already hidden and must be left alone.
+    """
+    if frame is None or getattr(frame, "ndim", 0) != 3:
+        return None
+    h, w = frame.shape[:2]
+    if h < 32 or w < 32:
+        return None
+    y0, y1 = int(h * 0.82), h
+    x0, x1 = 0, max(32, int(w * 0.14))
+    win = frame[y0:y1, x0:x1]
+    if win.size == 0:
+        return None
+    hsv = cv2.cvtColor(win, cv2.COLOR_BGR2HSV)
+    mask = cv2.inRange(hsv, (85, 80, 80), (115, 255, 255))
+    best = None
+    for contour in cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]:
+        x, y, bw, bh = cv2.boundingRect(contour)
+        if bw < 16 or bh < 16 or bw > 90 or bh > 90:
+            continue
+        if abs(bw - bh) > 0.45 * max(bw, bh):
+            continue
+        if cv2.contourArea(contour) < 0.35 * bw * bh:
+            continue
+        patch = win[y:y + bh, x:x + bw]
+        if patch.size == 0:
+            continue
+        white = patch.min(axis=2) >= 200
+        if int(white.sum()) < 8:
+            continue
+        mid = max(1, bh // 2)
+        top_white = int(white[:mid].sum())
+        bot_white = int(white[mid:].sum())
+        # A down arrow is wide at the top and pointed at the bottom, so more white sits in the upper half.
+        if top_white <= bot_white:
+            continue
+        area = bw * bh
+        if best is None or area > best[0]:
+            best = (area, int(x0 + x + bw / 2), int(y0 + y + bh / 2))
+    if best is None:
+        return None
+    return best[1], best[2]
+
+
+# The title bar is about 670 px wide on this screen. A 150 px half-crop cuts the ends off
+# names such as DART MONKEY and SNIPER MONKEY.
+PANEL_NAME_HALF = 330
+
+
+def panel_name_texts_from_frame(frame, cfg, ocr, side=None):
+    """Each OCR pass of the open panel title. Empty when the panel or the title cannot be read."""
+    if frame is None or ocr is None:
+        return []
+    pc = (cfg or {}).get("pops") or {}
+    if side not in ("left", "right"):
+        side = None
+        y0b = int(pc.get("bar_y", 56))
+        y1b = y0b + int(pc.get("bar_h", 44))
+        best, chosen = 0.0, None
+        tan = np.array((94, 153, 192), dtype=int)
+        H, W = frame.shape[:2]
+        for name in ("left", "right"):
+            cx = int(pc.get(name + "_cx", 0) or 0)
+            if cx <= 0:
+                continue
+            half = _live_px(cfg, 140, "x")
+            patch = frame[max(0, y0b): min(H, y1b), max(0, cx - half): min(W, cx + half)]
+            if patch.size == 0:
+                continue
+            b, g, r = patch[..., 0].astype(int), patch[..., 1].astype(int), patch[..., 2].astype(int)
+            purple = float(((b - g > 35) & (r - g > 20)).mean())
+            tan_frac = float((np.abs(patch.astype(int) - tan).max(axis=2) <= 18).mean())
+            frac = max(purple, 0.6 * tan_frac)
+            if frac > best:
+                best, chosen = frac, name
+        if chosen is None or best < 0.15:
+            return []
+        side = chosen
+    cx = int(pc.get(side + "_cx", 0) or 0)
+    if cx <= 0:
+        return []
+    H, W = frame.shape[:2]
+    half = _live_px(cfg, PANEL_NAME_HALF, "x")
+    y0 = int(pc.get("bar_y", 56))
+    y1 = y0 + int(pc.get("bar_h", 44)) + _live_px(cfg, 8, "y")
+    crop = frame[max(0, y0): min(H, y1), max(0, cx - half): min(W, cx + half)]
+    if crop.size == 0:
+        return []
+    texts = []
+    for variant in ocr.variants(crop):
+        text = (ocr.text(variant) or "").strip()
+        if text:
+            texts.append(text)
+    return texts
+
+
+def panel_name_from_frame(frame, cfg, ocr, side=None):
+    """Tower name printed on the open info panel, or None. Each OCR pass stays separate."""
+    texts = panel_name_texts_from_frame(frame, cfg, ocr, side=side)
+    if not texts:
+        return None
+    return max(texts, key=lambda text: len(re.sub(r"[^A-Za-z]", "", text)))
+
+
+def tower_name_matches(seen, want):
+    """True when an OCR panel title names the tower the server asked for."""
+    def norm(text):
+        return re.sub(r"[^a-z]", "", str(text or "").lower())
+    need = norm(want)
+    if not need:
+        return False
+    reads = seen if isinstance(seen, (list, tuple)) else [seen]
+    for item in reads:
+        got = norm(item)
+        if not got:
+            continue
+        # A one-letter scrap such as "e" is inside almost every tower name.
+        if len(got) < 4 and got != need:
+            continue
+        if need in got or got == need:
+            return True
+        # The crop can still drop a letter at either end. The read has to be most of the name.
+        if len(got) >= max(4, len(need) - 2) and got in need:
+            return True
+        stem = need.replace("monkey", "")
+        if len(stem) >= 4 and stem in got:
+            return True
+    return False
+
+
 class Game:
     def __init__(self, cfg, calib_dir="calibration", stop_check=None):
         self.cfg = cfg
@@ -2028,6 +2191,23 @@ class Game:
         frame = self.frame()
         return targeting_from_frame(frame, self.cfg, self.ocr)
 
+    def read_panel_name(self):
+        """OCR passes of the tower name on the open info panel, or None."""
+        frame = self.frame()
+        side = self._panel_side(frame)
+        if side is None:
+            return None
+        texts = panel_name_texts_from_frame(frame, self.cfg, self.ocr, side=side)
+        return texts or None
+
+    def ability_hide_button(self, frame=None):
+        """Click point of the blue down-arrow that hides abilities, or None."""
+        try:
+            shot = self.frame() if frame is None else frame
+        except Exception:
+            return None
+        return ability_hide_at(shot)
+
     def read_upgrade_prices(self, want=None, tries=3):
         """Prices printed on the three upgrade buttons of the open tower panel: {path index: price}. A path with no price on
         it (locked, closed, needs water, maxed) is simply missing. A price counts once two looks agree and none disagrees.
@@ -2119,7 +2299,7 @@ class Game:
             crop = getattr(self, "_last_cash_crop", None)
             if crop is None or not cash_crop_has_one_digit(crop, scale=cash_scale(crop, self.cfg)):
                 return False
-        if recent > 0 and value > max(recent * 8, recent + 50000):
+        if recent > 0 and value > max(recent * 8, recent + LARGE_CASH_RISE):
             return False
         return True
 
@@ -2417,7 +2597,7 @@ class Game:
             recent = getattr(self, "last_cash", None)
         if recent is None or value is None:
             return False
-        return leading_dollar_suspect(recent, value) or large_cash_rise(recent, value)
+        return cash_jump_suspect(recent, value)
 
     def _confirm_cash_value(self, value, recent=None):
         """Keep `value` only when a new digits-only screenshot agrees. Otherwise keep the last trusted cash."""

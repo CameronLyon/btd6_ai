@@ -68,6 +68,8 @@ The example fingerprint for Skull Tweak revision 1, test, silas, the tower order
 | POST | `/games/start` | Optional. A failed start does not cancel the game. A later upload with the same game id is valid. |
 | POST | `/games/upload` | Raw `application/zip`. Headers `X-Game-Id`, `X-Map-Id`, `X-Sha256`, `X-Fingerprint`. |
 | GET | `/games/{id}/status` | Stored receipt fields. |
+| POST | `/games/{id}/reread` | Additional-review pop reread. JSON `{towers:[{name, slot, pops, pops_known}]}`. One reread per game. |
+| POST | `/trainers/screenshot` | Raw JPEG or PNG of the current screen. Header `X-Command-ID`. Does not interrupt play. |
 | GET | `/live` | WebSocket. Client sends `{"type":"hello","device_id","trainer_token","session_id"}`. Server sends `{"type":"command",...}` or `{"type":"commands","commands":[...]}`. |
 | POST | `/commands/{id}/ack` | `{device_id, session_id, action_id, result, reason, applied_at}`. `result` is `applied`, `rejected`, or `timed_out`. |
 
@@ -106,7 +108,7 @@ Schema `btd6ai.gamezip.v1`. Members, each canonical JSON plus a newline except t
 
 `diagnostics.json` flags include `repeated_observation_hash` (8 identical observation hashes in a row), `low_ocr_confidence`, `invalid_action`, `impossible_balance`, `rejected_placement`, `watchdog`. A repeated valid strategy with different observations is not a flag. The client supplies the flags and displays the server's review decision. It does not decide that a packet is corrupt.
 
-Receipt JSON: `game_id`, `sha256`, `stored`, `duplicate`, `review_state` (`accepted`, `held`, `rejected`, or `pending`), `training` (`queued` only when accepted and not a duplicate, otherwise `not_promised`), `reason`. `stored: true` means the bytes are durable. It does not mean training has finished.
+Receipt JSON: `game_id`, `sha256`, `stored`, `duplicate`, `review_state` (`accepted`, `additional_review`, `held`, `rejected`, or `pending`), `training` (`queued` only when accepted and not a duplicate, otherwise `not_promised`), `reason`, `review_towers`, `additional_review_remaining`. `stored: true` means the bytes are durable. It does not mean the trainer may start the next game. The trainer waits until `review_state` is `accepted` or `rejected`. `additional_review` means reread the listed towers and POST `/games/{id}/reread`. A lost receipt is recovered with GET `/games/{id}/status`.
 
 Same game id and same bytes on a retry: `duplicate: true`, still one stored game, training not queued again. Same game id and different bytes: 409 `{error: "conflict", game_id, existing_sha256, got_sha256}`. The client stops retrying that packet. Header hash different from the body: 422 `{error: "hash mismatch", game_id}`. The client stops retrying until someone fixes it.
 
@@ -114,7 +116,7 @@ Retries: timeouts and 5xx use jittered backoff capped at 30 seconds, up to 6 att
 
 ## Commands
 
-Actions: `stop`, `resume`, `skip_round`, `kill`, `clear_kill`, `sync`, `exploration`. Anything else is rejected.
+Actions: `stop`, `resume`, `skip_round`, `kill`, `clear_kill`, `sync`, `exploration`, `screenshot`. Anything else is rejected.
 
 - `stop` cancels a queued click, releases keys, and pauses automation. The game itself may keep running.
 - `resume` rechecks focus, map, and calibration. It is rejected while a kill latch is set or alignment fails.
@@ -123,6 +125,7 @@ Actions: `stop`, `resume`, `skip_round`, `kill`, `clear_kill`, `sync`, `explorat
 - `clear_kill` is accepted from the server or from this PC. It persists the pause, then removes the latch. Automation stays paused until Resume. The same session, device, expiry, and duplicate checks apply as for the other remote actions.
 - `sync` runs a full inventory exchange. During a game the new model is staged and activated at the next game. Local history is not cleared.
 - `exploration` takes `params.percent`, a finite number from 0 to 100 inclusive. It applies at the next decision and is recorded on the action sequence.
+- `screenshot` captures the current screen immediately and uploads it. It does not click, pause, or wait for the round to end. Acknowledge received, then applied or failed.
 
 Duplicates of the same action id are ignored. An `expires_at` in the past is `timed_out`. A `device_id` for another PC is rejected.
 

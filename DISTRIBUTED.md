@@ -50,7 +50,7 @@ If the link drops and this PC has already verified a model, play can continue on
 
 ## Controls
 
-The panel shows trainer name, connection, map, mode, hero, round, lives, money, task, exploration, the active and pending model, last sync, and outstanding uploads. It also keeps calibration, Start, and the five server actions: Stop, Resume, Skip round, Kill, Sync, plus an exploration percent.
+The panel shows trainer name, connection, map, mode, hero, round, lives, money, task, exploration, the active and pending model, last sync, and outstanding uploads. It also keeps calibration, Start, and the server actions: Stop, Resume, Skip round, Kill, Sync, Screenshot, plus an exploration percent. After a game upload the trainer waits until the receipt is accepted or rejected. `additional_review` rereads the named towers and does not start the next game.
 
 F10 and the mouse-in-the-corner stop still end the process on their own. They do not clear a kill latch. The watchdog will not skip a round or interrupt while the session is paused or killed.
 

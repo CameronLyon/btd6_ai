@@ -116,14 +116,16 @@ class GameRecorder:
                 tower_name = ""
         if decoded and decoded[0] == "place" and len(decoded) > 2:
             slot = int(decoded[2])
-        money = int(getattr(env, "money", 0) or 0)
+        money_known = not bool(getattr(env, "money_estimated", False) or getattr(env, "cash_unreadable", False))
+        money = int(getattr(env, "money", 0) or 0) if money_known else None
         rnd = int(getattr(env, "rounds_done", 0) or 0)
         prev = self.actions[-1] if self.actions else None
         impossible = False
         if prev is not None and decoded and decoded[0] != "start":
-            if money < 0 or rnd < int(prev.get("round") or 0):
+            if money is not None and money < 0 or rnd < int(prev.get("round") or 0):
                 impossible = True
-            if money > int(prev.get("money") or 0) + 50000:
+            prev_money = prev.get("money")
+            if money is not None and prev_money is not None and money > int(prev_money) + 15000:
                 impossible = True
         row = {
             "i": len(self.actions),
@@ -136,13 +138,16 @@ class GameRecorder:
             "slot": slot,
             "round": rnd,
             "lives": int(getattr(env, "lives", 0) or 0),
-            "money": money,
             "obs_sha256": digest,
+        }
+        if money is not None:
+            row["money"] = money
+        row.update({
             "impossible_balance": impossible,
             "desc": (info or {}).get("desc") if isinstance(info, dict) else "",
             "event": (info or {}).get("event") if isinstance(info, dict) else "",
             "reward": (info or {}).get("reward") if isinstance(info, dict) else None,
-        }
+        })
         if self.field and slot is not None and model is not None and slot < len(model.slots):
             x, y = model.slots[slot]
             row["intended_uv"] = [round(v, 6) for v in map_uv(x, y, self.field)]

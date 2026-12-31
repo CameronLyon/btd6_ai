@@ -94,6 +94,10 @@ class Store:
         self.sweep_payloads = {}
         self.calibrations = {}
         self.calibration_payloads = {}
+        self.force_review = None
+        self.review_towers = []
+        self.rereads = {}
+        self.screenshots = {}
 
     def publish(self, body, model_bytes):
         key = (body["map_id"], body["fingerprint"])
@@ -384,6 +388,13 @@ class MockServer:
             game_id = path[len(API + "/games/"):-len("/status")]
             self._game_status(conn, req, game_id)
             return
+        if method == "POST" and path.startswith(API + "/games/") and path.endswith("/reread"):
+            game_id = path[len(API + "/games/"):-len("/reread")]
+            self._game_reread(conn, req, trainer, game_id)
+            return
+        if method == "POST" and path == API + "/trainers/screenshot":
+            self._screenshot(conn, req, trainer)
+            return
         if method == "POST" and path.startswith(API + "/commands/") and path.endswith("/ack"):
             action_id = path[len(API + "/commands/"):-len("/ack")]
             body = _json_body(req) or {}
@@ -640,6 +651,9 @@ class MockServer:
             _send(conn, 422, {"error": "hash mismatch", "game_id": game_id})
             return
         review, training = self._review(req["body"])
+        if self.store.force_review:
+            review = str(self.store.force_review)
+            training = "queued" if review == "accepted" else "not_promised"
         with self.store.lock:
             key = (map_id, game_id)
             existing = self.store.games.get(key)
@@ -650,7 +664,9 @@ class MockServer:
             duplicate = existing is not None
             if not duplicate:
                 self.store.games[key] = {"game_id": game_id, "map_id": map_id, "sha256": got,
-                                         "review_state": review, "blob": req["body"], "trainer": trainer["device_id"]}
+                                         "review_state": review, "blob": req["body"], "trainer": trainer["device_id"],
+                                         "review_towers": list(self.store.review_towers or []),
+                                         "additional_review_remaining": 1 if review == "additional_review" else 0}
                 if review == "accepted":
                     self.store.training.append(game_id)
                 else:
@@ -669,8 +685,10 @@ class MockServer:
             "review_state": review,
             "training": "queued" if review == "accepted" and not duplicate and not lie else "not_promised",
             "reason": "" if review == "accepted" else "held for review",
-            "state": "queued" if review == "accepted" and not duplicate else review,
+            "state": "review" if review == "additional_review" else ("queued" if review == "accepted" and not duplicate else review),
             "published": None,
+            "review_towers": list(self.store.review_towers or []) if review == "additional_review" else [],
+            "additional_review_remaining": 1 if review == "additional_review" else 0,
         })
 
     def _review(self, blob):
@@ -697,9 +715,83 @@ class MockServer:
         _send(conn, 200, {
             "game_id": game_id, "map_id": row["map_id"], "sha256": row["sha256"],
             "review_state": row["review_state"], "stored": True, "durable": True, "duplicate": True,
-            "training": "not_promised",
-            "state": "queued" if row["review_state"] == "accepted" else row["review_state"],
+            "training": "queued" if row["review_state"] == "accepted" else "not_promised",
+            "state": "review" if row["review_state"] == "additional_review" else (
+                "queued" if row["review_state"] == "accepted" else row["review_state"]),
+            "review_towers": list(row.get("review_towers") or []),
+            "additional_review_remaining": int(row.get("additional_review_remaining") or 0),
         })
+
+    def _game_reread(self, conn, req, trainer, game_id):
+        body = _json_body(req) or {}
+        towers = body.get("towers")
+        if not isinstance(towers, list):
+            _send(conn, 422, {"error": "towers is required"})
+            return
+        for item in towers:
+            if not isinstance(item, dict) or not isinstance(item.get("slot"), int):
+                _send(conn, 422, {"error": "slot must be an integer"})
+                return
+            pops = item.get("pops")
+            if pops is not None and (not isinstance(pops, (int, float)) or pops < 0):
+                _send(conn, 422, {"error": "pops is negative or not a number"})
+                return
+        with self.store.lock:
+            rows = [(key, row) for key, row in self.store.games.items() if key[1] == game_id]
+            if not rows:
+                _send(conn, 404, {"error": "unknown game"})
+                return
+            key, row = rows[0]
+            if row.get("review_state") != "additional_review" or int(row.get("additional_review_remaining") or 0) <= 0:
+                _send(conn, 409, {"error": "reread already used"})
+                return
+            self.store.rereads[game_id] = towers
+            bad = False
+            seen = {}
+            for item in towers:
+                pops = item.get("pops")
+                known = item.get("pops_known")
+                if pops is None or known is False:
+                    bad = True
+                    continue
+                if int(pops) > 2000000:
+                    bad = True
+                if int(pops) >= 100 and int(pops) in seen:
+                    bad = True
+                seen[int(pops)] = item.get("slot")
+            review = "rejected" if bad else "accepted"
+            row["review_state"] = review
+            row["additional_review_remaining"] = 0
+            if review == "accepted":
+                self.store.training.append(game_id)
+            digest = row["sha256"]
+            map_id = row["map_id"]
+        _send(conn, 200, {
+            "game_id": game_id, "map_id": map_id, "sha256": digest,
+            "stored": True, "durable": True, "duplicate": True,
+            "review_state": review,
+            "training": "queued" if review == "accepted" else "not_promised",
+            "reason": "" if review == "accepted" else "reread still irregular",
+            "state": "queued" if review == "accepted" else "rejected",
+            "additional_review_remaining": 0,
+            "review_towers": [],
+        })
+
+    def _screenshot(self, conn, req, trainer):
+        raw = req.get("body") or b""
+        ctype = (req.get("headers") or {}).get("content-type", "")
+        if "jpeg" not in ctype and "jpg" not in ctype and "png" not in ctype:
+            _send(conn, 422, {"error": "jpeg or png required"})
+            return
+        if len(raw) > 8 * 1024 * 1024 or len(raw) < 32:
+            _send(conn, 422, {"error": "screenshot size"})
+            return
+        command_id = (req.get("headers") or {}).get("x-command-id", "")
+        with self.store.lock:
+            self.store.screenshots[trainer["device_id"]] = {
+                "bytes": raw, "content_type": ctype, "command_id": command_id,
+            }
+        _send(conn, 200, {"ok": True, "stored": True})
 
     def _reference(self, conn, req, map_id):
         with self.store.lock:

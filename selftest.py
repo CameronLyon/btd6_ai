@@ -7223,6 +7223,189 @@ def end_of_round_cash_with_an_extra_digit_is_read_again():
     assert reads["n"] >= 1
 
 
+@test
+def extra_digit_cash_and_ability_hide_arrow():
+    from btd6ai.game_io import ability_hide_at, extra_digit_cash, cash_jump_suspect, tower_name_matches
+    assert extra_digit_cash(630, 6302)
+    assert extra_digit_cash(529, 5291)
+    assert not extra_digit_cash(630, 630)
+    assert cash_jump_suspect(529, 55550)
+    assert tower_name_matches("Wizard Monkey", "wizard_monkey")
+    assert tower_name_matches(["ART Monke", "DART MONKEY"], "dart_monkey")
+    assert tower_name_matches("DARt MonkeY", "dart_monkey")
+    assert tower_name_matches("SILAS", "silas")
+    assert not tower_name_matches("e", "dart_monkey")
+    assert not tower_name_matches("ART Monke ART Monke", "dart_monkey")
+    assert not tower_name_matches("IPeR Monk", "dart_monkey")
+    img = np.zeros((180, 220, 3), np.uint8)
+    # Blue circle with a white down-triangle in the bottom-left of a taller frame.
+    frame = np.zeros((400, 400, 3), np.uint8)
+    cv2.circle(frame, (36, 360), 18, (220, 180, 20), -1)
+    pts = np.array([[28, 352], [44, 352], [36, 368]], np.int32)
+    cv2.fillConvexPoly(frame, pts, (255, 255, 255))
+    got = ability_hide_at(frame)
+    assert got is not None and abs(got[0] - 36) < 8 and abs(got[1] - 360) < 8, got
+    up = frame.copy()
+    cv2.circle(up, (36, 360), 18, (220, 180, 20), -1)
+    pts = np.array([[28, 368], [44, 368], [36, 352]], np.int32)
+    cv2.fillConvexPoly(up, pts, (255, 255, 255))
+    assert ability_hide_at(up) is None
+
+
+@test
+def a_failed_upgrade_rereads_cash_when_the_bank_looked_large_enough():
+    from btd6ai.real_env import RealEnv
+
+    env = RealEnv.__new__(RealEnv)
+    env.money = 10000
+    env.hud_money = 10000
+    env.game = type("G", (), {})()
+    env.game.recover_cash = lambda required=False, recent=None: 1800
+    env._set_bank = lambda val: setattr(env, "money", int(val)) or int(val)
+    env._reread_cash_after_failed_upgrade(10000, 8000)
+    assert env.money == 1800
+
+
+@test
+def panel_title_crop_reads_the_full_tower_name():
+    """The title crop has to include both ends of a long name, and each OCR pass is matched on its own."""
+    from btd6ai.game_io import OCR, panel_name_texts_from_frame, tower_name_matches, PANEL_NAME_HALF
+    assert PANEL_NAME_HALF >= 300
+    try:
+        ocr = OCR({"backend": "auto", "threshold": 190, "scale": 3})
+    except Exception as e:
+        print(f"        (skipped: {e})")
+        return
+    cfg_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.json")
+    cfg = load_config(cfg_path if os.path.isfile(cfg_path) else "/nonexistent.json")
+    screen = cfg.get("screen") or {}
+    samples = [
+        (os.path.join("debug", "_review_dart_panel.png"), "right", "dart_monkey"),
+        (os.path.join("debug", "_sniper_panel_now.png"), "right", "sniper_monkey"),
+        (os.path.join("debug", "_left_panel.png"), "left", "dart_monkey"),
+        (os.path.join("debug", "pops_screen_1.png"), "right", "silas"),
+    ]
+    checked = 0
+    for path, side, want in samples:
+        if not os.path.isfile(path):
+            continue
+        frame = cv2.imread(path)
+        if frame is None or frame.shape[0] < 1000:
+            continue
+        if int(screen.get("w") or 0) not in (0, frame.shape[1]) or int(screen.get("h") or 0) not in (0, frame.shape[0]):
+            continue
+        texts = panel_name_texts_from_frame(frame, cfg, ocr, side=side)
+        assert texts, path
+        assert tower_name_matches(texts, want), (path, texts, want)
+        checked += 1
+    if checked == 0:
+        print("        (skipped: no saved panel pictures)")
+
+
+@test
+def first_review_pop_pass_selects_without_the_named_title_check():
+    """The end-of-game pop pass uses the ordinary tower select. The title check is for additional review."""
+    from btd6ai import real_env
+
+    class ReviewGame(FakeGame):
+        def __init__(self, cfg, calib_dir="calibration", stop_check=None):
+            super().__init__(cfg, calib_dir, stop_check)
+            self.view = "defeat"
+            self.name_reads = 0
+            self.panel = None
+
+        def state(self, frame=None):
+            return "defeat" if self.view == "defeat" else "other"
+
+        def sleep(self, secs):
+            pass
+
+        def click(self, x=None, y=None, button="left"):
+            if (x, y) == (1065, 801):
+                self.view = "review"
+            elif (x, y) == (1767, 983):
+                self.view = "defeat"
+            self.panel = "right"
+
+        def wait_panel(self, timeout=1.0):
+            return self.panel
+
+        def panel_open(self):
+            return self.panel
+
+        def read_panel_name(self):
+            self.name_reads += 1
+            return ["NOT THIS TOWER"]
+
+        def read_pops(self, tries=3, debug_dir=None, tower=None):
+            return 77
+
+        def review_continue_at(self, frame=None):
+            return None
+
+        def clear_placement(self):
+            pass
+
+        def deselect(self):
+            self.panel = None
+
+        def ensure_closed(self):
+            self.panel = None
+
+        def frame(self):
+            return np.zeros((1080, 1920, 3), np.uint8)
+
+    real_env.Game = ReviewGame
+    cfg = make_cfg(8)
+    env = real_env.RealEnv(cfg, Knowledge(None), np.random.default_rng(0))
+    env.rounds_done, env.lives = 12, 0
+    env.model.apply_place_ok(0, 0, 200)
+    env._final_pops()
+    assert env.game.name_reads == 0
+    assert env.model.towers[0].pops == 77
+
+    env.game.view = "defeat"
+    env.game.name_reads = 0
+    rows = env.reread_review_towers([{"name": "dart_monkey", "slot": 0}])
+    assert env.game.name_reads >= 1
+    assert rows == [{"name": "dart_monkey", "slot": 0, "pops": None, "pops_known": False}]
+    assert not env._named_pop_reread
+
+
+@test
+def a_closed_or_unnamed_panel_does_not_match_the_tower():
+    from btd6ai.real_env import RealEnv
+    from btd6ai.buildmodel import BuildModel, Knowledge, Tower
+
+    env = RealEnv.__new__(RealEnv)
+    cfg = make_cfg()
+    env.model = BuildModel(cfg, Knowledge(None), np.random.default_rng(0))
+    tw = Tower(0, 0)
+    env.model.towers = [tw]
+    env.game = type("G", (), {})()
+    env.game.panel_open = lambda: None
+    env.game.read_panel_name = lambda: ["DART MONKEY"]
+    assert not env._panel_matches_tower(0)
+    env.game.panel_open = lambda: "right"
+    env.game.read_panel_name = lambda: None
+    assert not env._panel_matches_tower(0)
+    env.game.read_panel_name = lambda: ["DART MONKEY"]
+    env._read_panel_tiers = lambda: [0, 0, 0]
+    env._panel_belongs_to = lambda slot: True
+    assert env._panel_matches_tower(0)
+
+
+@test
+def illegal_crosspaths_are_rejected():
+    from btd6ai.real_env import RealEnv
+    env = RealEnv.__new__(RealEnv)
+    assert env._crosspath_legal([0, 2, 5])
+    assert env._crosspath_legal([5, 2, 0])
+    assert not env._crosspath_legal([5, 2, 2])
+    assert not env._crosspath_legal([3, 3, 0])
+    assert not env._crosspath_legal([2, 3, 3])
+
+
 if __name__ == "__main__":
     print(f"\n{len(PASSED)} passed, {len(FAILED)} failed")
     sys.exit(1 if FAILED else 0)

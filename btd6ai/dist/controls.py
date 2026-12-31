@@ -6,7 +6,7 @@ from btd6ai.dist.paths import latch_path
 from btd6ai.dist.protocol import parse_time, utc_now
 
 
-ACTIONS = ("stop", "resume", "skip_round", "kill", "clear_kill", "sync", "exploration")
+ACTIONS = ("stop", "resume", "skip_round", "kill", "clear_kill", "sync", "exploration", "screenshot")
 
 
 def load_latch(runs):

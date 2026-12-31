@@ -10,7 +10,9 @@ from . import actions
 from . import prices as price_table
 from . import trackscan
 from .envbase import AutomationHeld, BaseEnv, GameStateError
-from .game_io import Game, Screen, cash_reads_agree, large_cash_rise, leading_dollar_suspect, save_debug_image
+from .game_io import (
+    Game, Screen, cash_jump_suspect, cash_reads_agree, extra_digit_cash, large_cash_rise,
+    leading_dollar_suspect, save_debug_image, tower_name_matches)
 from .hudmap import adapt_cfg_to_screen, screen_scale
 
 log = logging.getLogger("env")
@@ -76,6 +78,7 @@ class RealEnv(BaseEnv):
         self.pops_unknown = 0
         self.last_game_towers = []
         self.pop_crop_off_screen = False
+        self._abilities_hidden = False
 
     # ---- new game ------------------------------------------------------------------------
     def _test_game_begun(self, money, lives):
@@ -154,6 +157,7 @@ class RealEnv(BaseEnv):
         self._pops_unreachable = {}
         self._cont_hud = int(self.cfg["game"].get("first_round", 1))    # the round the HUD showed last
         self.opening_cash = None
+        self._abilities_hidden = False
         self.hud_round_failed = False
         self.end_hud_round = None
         self.pop_recovery = {}
@@ -466,6 +470,66 @@ class RealEnv(BaseEnv):
         # Round 39 on this map totals about 11,300 pops across the board. One tower with far more than that is a misread.
         return pops <= max(20000, rnd * 4000)
 
+    def _crosspath_legal(self, tiers):
+        """At most two paths upgraded, and only one path at tier 3 or higher."""
+        try:
+            tiers = [int(v) for v in tiers]
+        except (TypeError, ValueError):
+            return False
+        if len(tiers) != 3 or any(v < 0 or v > 5 for v in tiers):
+            return False
+        upgraded = sum(1 for v in tiers if v > 0)
+        high = sum(1 for v in tiers if v >= 3)
+        return upgraded <= 2 and high <= 1
+
+    def _panel_matches_tower(self, slot):
+        """True when a panel is open and its title names this tower. A missing read is not a match."""
+        tw = next((w for w in self.model.towers if w.slot == slot), None)
+        if tw is None:
+            return False
+        panel = getattr(self.game, "panel_open", None)
+        if panel is not None:
+            try:
+                if not panel():
+                    return False
+            except Exception:
+                return False
+        want = self.model.name(tw.t)
+        reader = getattr(self.game, "read_panel_name", None)
+        seen = None
+        if reader is not None:
+            try:
+                seen = reader()
+            except Exception:
+                seen = None
+        if not seen or not tower_name_matches(seen, want):
+            return False
+        tiers = self._read_panel_tiers()
+        if tiers is not None and [int(v) for v in tw.tiers] != [int(v) for v in tiers]:
+            # A neighbor can share a name. The owned pips have to match the recorded tower.
+            if self._crosspath_legal(tiers):
+                tw.tiers = [int(v) for v in tiers]
+            else:
+                return False
+        if tiers is not None and not self._crosspath_legal(tiers):
+            return False
+        return self._panel_belongs_to(slot)
+
+    def _select_named_tower(self, slot, wait=0.8):
+        """Open the named tower. The first click may have opened a neighbor."""
+        g = self.game
+        if self._select_tower(slot, wait=wait) and self._panel_matches_tower(slot):
+            return True
+        x0, y0 = self._point(slot)
+        offsets = ((-18, 0), (18, 0), (0, -18), (0, 18), (-12, -12), (12, 12), (0, -36))
+        for dx, dy in offsets:
+            g.ensure_closed()
+            with actions.doing("select tower"):
+                g.click(int(x0 + dx), int(y0 + dy))
+            if g.wait_panel(wait) and self._panel_matches_tower(slot):
+                return True
+        return bool(self._select_tower(slot, wait=wait) and self._panel_matches_tower(slot))
+
     def _read_pops(self, slot):
         g = self.game
         g.clear_placement()
@@ -475,14 +539,18 @@ class RealEnv(BaseEnv):
         if not end_review and self.rounds_done - dead.get(slot, -99) < 10:
             return None                                       # no spot selected it a moment ago: do not waste 3 s again
         recovery = "normal"
-        if not self._select_tower(slot, wait=0.6):
+        # The first Review Map pass selects the tower the way a normal pop read does. Named reselect,
+        # nearby offsets, and the title check are for the server's additional-review reread.
+        named = bool(getattr(self, "_named_pop_reread", False))
+        opener = self._select_named_tower if named else self._select_tower
+        if not opener(slot, wait=0.6):
             if not end_review:
                 dead[slot] = self.rounds_done
                 return None
             self.pops_recovery_used = True
             recovery = "reopen"
             g.ensure_closed()
-            if not self._select_tower(slot, wait=1.0):
+            if not opener(slot, wait=1.0):
                 dead[slot] = self.rounds_done
                 self.pop_recovery[int(slot)] = "select failed"
                 return None
@@ -509,14 +577,16 @@ class RealEnv(BaseEnv):
             tw = next((w for w in self.model.towers if w.slot == slot), None)
             tower = self.model.name(tw.t) if tw is not None else None
             pops = g.read_pops(debug_dir=dbg, tower=tower)
-            if pops is not None and not self._panel_belongs_to(slot):
+            belongs = self._panel_matches_tower if named else self._panel_belongs_to
+            if pops is not None and not belongs(slot):
                 log.warning("pop read on slot %s: the open panel is not this tower's - reading again", slot)
                 g.ensure_closed()
-                if self._select_tower(slot, wait=1.0):
+                if opener(slot, wait=1.0):
                     pops = g.read_pops(debug_dir=dbg, tower=tower)
-                    if pops is not None and not self._panel_belongs_to(slot):
+                    if pops is not None and not belongs(slot):
                         pops = None
-            if pops is not None and not self._pop_count_possible(pops):
+            keep_impossible = bool(getattr(self, "_keep_impossible_pops", False))
+            if pops is not None and not self._pop_count_possible(pops) and not keep_impossible:
                 log.warning("pop count %s on slot %s is impossible for round %s - ignored",
                             pops, slot, getattr(self, "rounds_done", "?"))
                 pops = None
@@ -721,6 +791,7 @@ class RealEnv(BaseEnv):
         self._capture_highlight()          # Review Map shows the field if no earlier frame was kept
         try:
             self.sample_pops()
+            self._reread_illegal_crosspaths()
         finally:
             self._click_review_continue(rv)
             self._note_end_hud_round()
@@ -737,7 +808,108 @@ class RealEnv(BaseEnv):
             return
         self.game.deselect()
         self.sample_pops()
+        self._reread_illegal_crosspaths()
         self._note_end_hud_round()
+
+    def _reread_illegal_crosspaths(self):
+        """A panel that shows 5-2-2 is a bad read. Re-open the tower. Do not guess a legal path."""
+        g = getattr(self, "game", None)
+        if g is None:
+            return
+        for tw in list(self.model.towers):
+            if self._crosspath_legal(tw.tiers):
+                continue
+            log.warning("%s@%d has illegal tiers %s - reading the upgrade panel again",
+                        self.model.name(tw.t), tw.slot, tw.tiers)
+            try:
+                g.ensure_closed()
+                if self._select_named_tower(tw.slot, wait=1.0):
+                    tiers = self._read_panel_tiers()
+                    if tiers is not None and self._crosspath_legal(tiers):
+                        tw.tiers = [int(v) for v in tiers]
+            except Exception as exc:
+                log.warning("could not reread tiers on slot %s (%s)", tw.slot, exc)
+            finally:
+                try:
+                    g.deselect()
+                except Exception:
+                    pass
+
+    def reread_review_towers(self, review_towers):
+        """Second pop read for the towers the server sent back. Other towers stay as uploaded."""
+        out = []
+        g = getattr(self, "game", None)
+        opened = False
+        st = None
+        if g is not None:
+            try:
+                st = g.state()
+            except Exception:
+                st = None
+        if st == "defeat":
+            opened = self._reopen_review_map()
+        self._end_pops_read = True
+        self._keep_impossible_pops = True
+        self._named_pop_reread = True
+        try:
+            for item in review_towers or []:
+                name = str((item or {}).get("name") or "")
+                try:
+                    slot = int((item or {}).get("slot"))
+                except (TypeError, ValueError):
+                    continue
+                tw = next((w for w in self.model.towers if int(w.slot) == slot), None)
+                kind = self.model.counter_kind(tw) if tw is not None else "pops"
+                pops = None
+                known = False
+                if tw is None or g is None or (st == "defeat" and not opened):
+                    pops, known = None, False
+                elif kind == "none":
+                    pops, known = None, False
+                else:
+                    try:
+                        got = self._read_pops(slot)
+                    except Exception:
+                        got = None
+                    if got is None:
+                        pops, known = None, False
+                    else:
+                        pops, known = int(got), True
+                        tw.pops = int(got)
+                out.append({"name": name or (self.model.name(tw.t) if tw is not None else ""),
+                            "slot": slot, "pops": pops, "pops_known": known})
+        finally:
+            self._keep_impossible_pops = False
+            self._named_pop_reread = False
+            rv = (self.cfg.get("pops") or {}).get("review") or {}
+            if opened and rv.get("back"):
+                try:
+                    self._click_review_continue(rv)
+                except Exception as exc:
+                    log.warning("could not leave Review Map after the additional read (%s)", exc)
+        return out
+
+    def _reopen_review_map(self):
+        g = self.game
+        rv = (self.cfg.get("pops") or {}).get("review") or {}
+        if not rv.get("open"):
+            return False
+        clicks = [rv["open"]] + ([rv["open_alt"]] if rv.get("open_alt") else [])
+        for pt in clicks:
+            try:
+                g.click_checked(*pt)
+            except Exception:
+                try:
+                    g.click(*pt)
+                except Exception:
+                    continue
+            g.sleep(rv.get("wait", 2.0))
+            try:
+                if g.state() != "defeat":
+                    return True
+            except Exception:
+                return True
+        return False
 
     def _note_end_hud_round(self):
         """HUD round at the end of the game. Do not guess completed+6 unless the live read agrees."""
@@ -782,14 +954,46 @@ class RealEnv(BaseEnv):
         if g.wait_state(("defeat",), timeout=6) != "defeat":
             raise GameStateError("could not get back to the Defeat screen after the Review Map pop check")
 
+    def _opening_cash_plausible(self, money):
+        """A Test opening balance is the mode start, not that number with an extra digit."""
+        try:
+            money = int(money)
+        except (TypeError, ValueError):
+            return False
+        start = int((self.cfg.get("game") or {}).get("start_money") or 650)
+        if money < 0:
+            return False
+        if extra_digit_cash(start, money) or extra_digit_cash(money, start):
+            return False
+        if money > max(start + 80, int(start * 1.5)):
+            return False
+        return True
+
     def _note_opening_cash(self, money):
         """Keep the first successful cash integer of the game. Prefer the pre-spend opening read."""
         if self.opening_cash is not None:
             return
         try:
-            self.opening_cash = int(money)
+            got = int(money)
         except (TypeError, ValueError):
             self.opening_cash = None
+            return
+        if not self._opening_cash_plausible(got):
+            recover = getattr(getattr(self, "game", None), "recover_cash", None)
+            again = None
+            if recover is not None:
+                try:
+                    again = recover(required=False, recent=None)
+                except Exception:
+                    again = None
+            if again is not None and self._opening_cash_plausible(again):
+                log.info("opening cash $%s was not a plausible Test balance - using $%s", got, int(again))
+                got = int(again)
+            else:
+                log.warning("opening cash $%s is not a plausible Test balance - leaving it unread", got)
+                self.opening_cash = None
+                return
+        self.opening_cash = got
 
     def _note_cash_state(self):
         game = getattr(self, "game", None)
@@ -817,6 +1021,7 @@ class RealEnv(BaseEnv):
     def _publish_hud(self, force=False):
         """Read cash, lives and the round, and send them to the panel. A bad read keeps the previous number."""
         g = self.game
+        self._maybe_hide_abilities()
         peek = getattr(g, "peek_hud", None)
         if peek is None:
             return
@@ -908,7 +1113,7 @@ class RealEnv(BaseEnv):
             return self.money
         # A misread '$' becomes a leading digit: 5133 -> 85133, or 5133 -> 8133. Two looks can agree and
         # still both be wrong. A large rise inside the round is confirmed the same way, with a new screenshot.
-        if leading_dollar_suspect(old, agreed) or large_cash_rise(old, agreed):
+        if cash_jump_suspect(old, agreed):
             confirm = None
             reader = getattr(self.game, "read_cash_digits", None)
             if reader is None:
@@ -938,7 +1143,7 @@ class RealEnv(BaseEnv):
             return False
         if new <= old:
             return False
-        if _banana_digit(old, new):
+        if _banana_digit(old, new) or extra_digit_cash(old, new):
             return True
         return (new - old) > self._round_can_pay()
 
@@ -965,6 +1170,7 @@ class RealEnv(BaseEnv):
         return self.sync_bank()
 
     def _place(self, t, slot):
+        self._maybe_hide_abilities()
         self._maybe_aim_mod_target()
         self._place_tag = "%s_slot%d" % (self.cfg["towers"][t]["name"], slot) if self.cfg["towers"][t].get("big") else None
         tcfg = self.cfg["towers"][t]
@@ -1372,6 +1578,7 @@ class RealEnv(BaseEnv):
             pass          # a picture must never cost a placement
 
     def _upgrade(self, tw, path):
+        self._maybe_hide_abilities()
         self._maybe_aim_mod_target()
         g = self.game
         self.cash_short = False
@@ -1460,7 +1667,10 @@ class RealEnv(BaseEnv):
                 log.info("panel levels for %s@slot %s: %s (path %d was tier %d, now %d)",
                          self.model.name(tw.t), tw.slot, self.panel_tiers, path + 1, was, owned)
             # The pips are the tower's real levels. A purchase is whatever raised this path.
-            return owned > was, self._money_after(before) if owned > was else before
+            if owned > was:
+                return True, self._money_after(before)
+            self._reread_cash_after_failed_upgrade(before, seen_price or known)
+            return False, self.money
         # What the button said beats a remembered price that income may have skewed: a stale $500 in memory for a $205 upgrade
         # made a real $205 drop look too small to be a purchase (seen live: the record of the tower fell a tier behind).
         ref = seen_price if seen_price else known
@@ -1485,7 +1695,42 @@ class RealEnv(BaseEnv):
                 log.info("money read %s then %s - using the settled value", after, after2)
                 after = after2
                 ok = (before - after) >= max(20, 0.5 * ref if ref else 0)
+        if not ok:
+            self._reread_cash_after_failed_upgrade(before, ref)
+            after = int(self.money)
         return ok, after
+
+    def _reread_cash_after_failed_upgrade(self, before, price):
+        """A refused upgrade that the bank seemed to cover is often a high cash misread."""
+        try:
+            before = int(before)
+        except (TypeError, ValueError):
+            return
+        try:
+            price = int(price) if price is not None else 0
+        except (TypeError, ValueError):
+            price = 0
+        if price > 0 and before < price:
+            return
+        recover = getattr(getattr(self, "game", None), "recover_cash", None)
+        got = None
+        if recover is not None:
+            try:
+                got = recover(required=False, recent=None)
+            except Exception:
+                got = None
+        if got is None:
+            peek = getattr(self, "sync_bank", None)
+            if peek is not None:
+                try:
+                    peek()
+                except Exception:
+                    pass
+            return
+        got = int(got)
+        if got != int(self.money):
+            log.info("upgrade failed while the bank looked like $%d - cash reread is $%d", before, got)
+        self._set_bank(got)
 
     def _read_panel_tiers(self):
         """Owned levels from the open tower panel. None when the pips cannot be read."""
@@ -1693,6 +1938,34 @@ class RealEnv(BaseEnv):
         except Exception as e:                          # a stray mouse move must never cost a round
             logging.getLogger("env").warning("could not move the mouse onto the farm: %s", e)
 
+    def _maybe_hide_abilities(self):
+        """Click the blue down-arrow once, then leave the ability bar hidden for the rest of the game.
+
+        The arrow only appears after an ability is ready, so a miss at the start of the game is normal.
+        Off-menu clicks were landing on those ability buttons.
+        """
+        if getattr(self, "_abilities_hidden", False):
+            return
+        g = getattr(self, "game", None)
+        finder = getattr(g, "ability_hide_button", None)
+        if finder is None:
+            return
+        try:
+            pt = finder()
+        except Exception:
+            return
+        if not pt:
+            return
+        try:
+            with actions.doing("hide abilities"):
+                g.click(int(pt[0]), int(pt[1]))
+            g.sleep(0.2)
+        except Exception as exc:
+            log.warning("could not hide the ability bar (%s)", exc)
+            return
+        self._abilities_hidden = True
+        log.info("hid the ability bar at (%s, %s)", pt[0], pt[1])
+
     def _fire_abilities(self, ab):
         """Press the ability hotkeys (1..0). Abilities that are cooling down, or don't exist, ignore the key.
         AutoAbilityMod already clicks those buttons, so this only finishes a target the mod left waiting."""
@@ -1802,6 +2075,7 @@ class RealEnv(BaseEnv):
             if time.time() - last_hud >= 1.0:
                 last_hud = time.time()
                 self._publish_hud()
+                self._maybe_hide_abilities()
             if st == "defeat":
                 self._publish_hud(force=True)
                 first = int(gc.get("first_round", 1))
@@ -1955,6 +2229,7 @@ class RealEnv(BaseEnv):
             if time.time() - last_hud >= 1.0:
                 last_hud = time.time()
                 self._publish_hud()
+                self._maybe_hide_abilities()
             if st == "defeat":
                 self._heat_flush()
                 self._publish_hud(force=True)

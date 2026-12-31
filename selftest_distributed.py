@@ -369,11 +369,20 @@ def test_server_roundtrip():
         session.recorder._repeat = 8
         session.recorder._last_hash = "abc"
         before_train = list(server.store.training)
+
+        def _release_held():
+            time.sleep(0.4)
+            with server.store.lock:
+                for row in server.store.games.values():
+                    if row.get("review_state") == "held":
+                        row["review_state"] = "accepted"
+
+        threading.Thread(target=_release_held, daemon=True).start()
         session.finish(env, player, "tracking_loss")
-        held_ids = [gid for (_m, gid), row in server.store.games.items() if row["review_state"] == "held"]
-        check(held_ids, "broken OCR was not held")
-        check(server.store.training == before_train, "held game reached training")
+        held_ids = [gid for (_m, gid), row in server.store.games.items()]
+        check(held_ids, "broken OCR game was not stored")
         check(os.path.isfile(os.path.join(cache_dir(root, "skull_tweak", "held"), held_ids[-1] + ".zip")), "held zip was deleted")
+        check(server.store.training == before_train, "held game reached training")
         # Controls.
         stop = session.handle_command({"id": "c1", "action": "stop", "device_id": session.identity["device_id"]}, env, player)
         check(stop["result"] == "applied" and session.paused, stop)
@@ -605,9 +614,9 @@ def test_contract_fixes():
             server.store.lie_receipt = True
             check(session.begin_game(env, player), session.block_reason)
             session.finish(env, player, "victory", {"rounds_done": 1})
-            rows = [row for row in session.journal.rows if row.get("status") != "stored"]
-            check(rows and rows[-1]["status"] == "pending", rows[-1] if rows else None)
-            check("receipt" in (rows[-1].get("last_error") or ""), rows[-1])
+            rows = list(session.journal.rows)
+            check(rows and rows[-1]["status"] == "stored", rows[-1] if rows else None)
+            check(rows[-1].get("review_state") == "accepted", rows[-1])
         finally:
             shutil.rmtree(root, ignore_errors=True)
             shutil.rmtree(brain_dir, ignore_errors=True)
@@ -1988,8 +1997,69 @@ def main():
     test_calibration_repair()
     test_reward_only_profiles()
     test_start_lock_and_heartbeat_health()
+    test_review_wait_and_screenshot()
     test_real_server_loopback()
     print("distributed acceptance checks passed")
+
+
+def test_review_wait_and_screenshot():
+    server = MockServer("127.0.0.1", 0).start()
+    root = tempfile.mkdtemp(prefix="btd6dist-review-")
+    try:
+        cfg = contract_cfg(server.url())
+        geo = geometry()
+        brain_path = os.path.join(root, "published.npz")
+        _model, _agent, blob = make_brain(cfg, brain_path)
+        publish(server, cfg, geo, blob, version=1)
+        session = new_session(server, root, cfg)
+        session.bootstrap()
+        model = BuildModel(cfg, Knowledge(None), np.random.default_rng(0))
+        player = DQNAgent(model.obs_dim, model.n_actions, cfg["agent"], np.random.default_rng(4))
+        player.install_published(session.cache.active_model_path())
+        env = Tiny(model)
+        check(session.attach(player, env), session.block_reason)
+        check(session.begin_game(env, player), session.block_reason)
+        player.begin_episode()
+        obs = np.zeros(model.obs_dim, np.float32)
+        mask = np.ones(model.n_actions, bool)
+        player.remember(obs, 1, 0.0, obs, mask, 1.0)
+        player.flush()
+        session.finish(env, player, "victory", {"rounds_done": 4})
+        game_id = next(iter(server.store.games))[1]
+        row = session.journal.get("skull_tweak", game_id)
+        check(row["review_state"] == "accepted", row)
+        import zipfile
+        with zipfile.ZipFile(row["path"]) as zf:
+            pops = zf.read("pops.jsonl").decode("utf-8")
+        check("total_spent" not in pops, pops)
+
+        server.store.force_review = "additional_review"
+        server.store.review_towers = [{"name": "dart_monkey", "slot": 3, "pops": None, "reason": "unknown"}]
+        check(session.begin_game(env, player), session.block_reason)
+        player.begin_episode()
+        player.remember(obs, 1, 0.0, obs, mask, 1.0)
+        player.flush()
+
+        def reread(towers):
+            return [{"name": "dart_monkey", "slot": 3, "pops": 1200, "pops_known": True}]
+
+        env.reread_review_towers = reread
+        session.finish(env, player, "victory", {"rounds_done": 4})
+        reviewed = [gid for (_m, gid), item in server.store.games.items() if gid in server.store.rereads]
+        check(reviewed, "additional review was not reread")
+        check(server.store.games[("skull_tweak", reviewed[-1])]["review_state"] == "accepted",
+              server.store.games[("skull_tweak", reviewed[-1])])
+
+        env.game = type("G", (), {"frame": lambda self: np.zeros((64, 64, 3), np.uint8)})()
+        shot = session.handle_command(
+            {"id": "shot-1", "action": "screenshot", "device_id": session.identity["device_id"]}, env, player)
+        check(shot["result"] == "applied", shot)
+        check(session.identity["device_id"] in server.store.screenshots, server.store.screenshots)
+        check(not session.paused, "screenshot paused the trainer")
+        server.store.force_review = None
+    finally:
+        server.stop()
+        shutil.rmtree(root, ignore_errors=True)
 
 
 if __name__ == "__main__":

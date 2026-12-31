@@ -867,6 +867,10 @@ class DistSession:
                     self._upload_game(row.get("map_id") or map_id, row.get("game_id") or "")
                 finally:
                     self.journal = saved
+            for row in list(journal.rows):
+                if row.get("status") == "stored" and str(row.get("review_state") or "") in (
+                        "additional_review", "held", "review", "pending", ""):
+                    self._settle_review(self.env, row.get("map_id") or map_id, row.get("game_id") or "")
 
     def _apply_server_record(self, item):
         """Reconcile one inventory or status record. A hash mismatch is never marked delivered."""
@@ -890,6 +894,10 @@ class DistSession:
                 row["review_state"] = str(item.get("review_state") or row.get("review_state") or "")
                 row["training"] = str(item.get("training") or row.get("training") or "")
                 row["duplicate"] = bool(item.get("duplicate"))
+                if item.get("review_towers") is not None:
+                    row["review_towers"] = item.get("review_towers")
+                if item.get("additional_review_remaining") is not None:
+                    row["additional_review_remaining"] = item.get("additional_review_remaining")
             else:
                 return
             try:
@@ -1425,6 +1433,8 @@ class DistSession:
             return False
         if self.killed or self.corrupt_block or self.block_reason or self.server_held:
             return False
+        if self._unsettled_review():
+            return False
         if not self.installed or not self.ready:
             return False
         if self._needs_alignment() and not self.slots_are_canonical():
@@ -1517,9 +1527,19 @@ class DistSession:
         except Exception:
             row = None
         if row and row.get("status") == "stored":
-            self._clear_open_start()
-            self.game_id = ""
-            return True
+            state = str(row.get("review_state") or "")
+            if state not in ("accepted", "rejected"):
+                self._settle_review(self.env, self.map_id, game_id)
+                try:
+                    row = self.journal.get(self.map_id, game_id)
+                except Exception:
+                    row = None
+                state = str((row or {}).get("review_state") or "")
+            if state in ("accepted", "rejected"):
+                self._clear_open_start()
+                self.game_id = ""
+                return True
+            return False
         return False
 
     def _reconnect_to_clear_start(self):
@@ -1701,8 +1721,9 @@ class DistSession:
                 step = recovery.get(int(tw.slot), "read" if fact["pops_known"] else "unknown")
                 row = {
                     "at": utc_now(), "tower": fact["tower"], "slot": fact["slot"],
-                    "pops": fact["pops"], "state": "read" if fact["pops_known"] else "unknown",
-                    "counter_kind": fact["counter_kind"], "total_spent": fact["total_spent"],
+                    "pops": fact["pops"], "pops_known": bool(fact["pops_known"]),
+                    "state": "read" if fact["pops_known"] else "unknown",
+                    "counter_kind": fact["counter_kind"],
                     "placed_round": fact["placed_round"], "observed_round": fact["observed_round"],
                     "rounds_owned": fact["rounds_owned"], "tiers": fact["tiers"],
                     "read_age": fact["read_age"], "targeting": targeting,
@@ -1832,15 +1853,18 @@ class DistSession:
         except DiskGuard:
             self.log.error("could not update the upload journal; the zip at %s is kept", dest)
         self._upload_game(meta["map_id"], meta["game_id"])
+        self._settle_review(env, meta["map_id"], meta["game_id"])
         self._note_archive(outcome, partial)
         env._highlight = None
         stored = False
+        review = ""
         try:
             row = self.journal.get(meta["map_id"], meta["game_id"])
             stored = bool(row and row.get("status") == "stored")
+            review = str((row or {}).get("review_state") or "")
         except Exception:
             stored = False
-        if stored or not self.start_accepted:
+        if (stored and review in ("accepted", "rejected")) or not self.start_accepted:
             self._clear_open_start()
             self.game_id = ""
         self.recorder = None
@@ -1896,6 +1920,10 @@ class DistSession:
         row["training"] = str((reply or {}).get("training") or "")
         row["duplicate"] = bool((reply or {}).get("duplicate"))
         row["last_error"] = ""
+        if isinstance(reply, dict) and reply.get("review_towers") is not None:
+            row["review_towers"] = reply.get("review_towers")
+        if isinstance(reply, dict) and reply.get("additional_review_remaining") is not None:
+            row["additional_review_remaining"] = reply.get("additional_review_remaining")
         self.review = reply if isinstance(reply, dict) else {}
         if str(row.get("game_id") or "") and str(row.get("game_id") or "") == str(self.game_id or ""):
             self._clear_open_start()
@@ -2013,6 +2041,209 @@ class DistSession:
         self._remember_receipt(row, reply, blob)
         return reply
 
+    def _review_state_of(self, row=None, reply=None):
+        if isinstance(reply, dict) and reply.get("review_state"):
+            return str(reply.get("review_state") or "")
+        if isinstance(row, dict):
+            return str(row.get("review_state") or "")
+        review = self.review if isinstance(self.review, dict) else {}
+        return str(review.get("review_state") or "")
+
+    def _unsettled_review(self):
+        """A stored game still waiting on additional review or an operator hold."""
+        try:
+            journals = self._journals()
+        except Exception:
+            journals = [(self.map_id, self.journal)]
+        for _name, journal in journals:
+            for row in journal.rows:
+                if row.get("status") != "stored":
+                    continue
+                state = str(row.get("review_state") or "")
+                if state in ("additional_review", "held", "review", "pending"):
+                    return row
+        return None
+
+    def _review_wait(self, seconds):
+        delay = float(seconds)
+        sleeper = getattr(self.http, "sleep", None) or time.sleep
+        end = time.time() + delay
+        while time.time() < end:
+            if self.stop.is_set() or self._closed:
+                return False
+            try:
+                self.pump(self.env, None)
+            except Exception:
+                pass
+            left = end - time.time()
+            if left <= 0:
+                break
+            sleeper(min(0.2, left))
+        return not self.stop.is_set()
+
+    def _poll_game_status(self, game_id):
+        try:
+            _status, reply, _hdr = self.http.call("GET", API + "/games/" + game_id + "/status")
+        except ApiError as exc:
+            if exc.status in (429,) or exc.status >= 500 or exc.status == 0:
+                wait = exc.retry_after if exc.status == 429 and exc.retry_after else 2.0
+                self._review_wait(min(30.0, max(1.0, wait)))
+            return None
+        return reply if isinstance(reply, dict) else None
+
+    def _reread_listed_towers(self, env, towers):
+        reader = getattr(env, "reread_review_towers", None) if env is not None else None
+        if reader is not None:
+            try:
+                got = reader(towers)
+                if isinstance(got, list) and got:
+                    return got
+            except Exception as exc:
+                self.log.warning("additional review reread failed (%s)", exc)
+        out = []
+        for item in towers or []:
+            if not isinstance(item, dict):
+                continue
+            try:
+                slot = int(item.get("slot"))
+            except (TypeError, ValueError):
+                continue
+            out.append({
+                "name": str(item.get("name") or ""),
+                "slot": slot,
+                "pops": None,
+                "pops_known": False,
+            })
+        return out
+
+    def _post_reread(self, game_id, towers):
+        body = {"towers": towers}
+        try:
+            _status, reply, _hdr = self.http.call(
+                "POST", API + "/games/" + game_id + "/reread", body=body, timeout=60.0)
+        except ApiError as exc:
+            if exc.status == 409:
+                return self._poll_game_status(game_id)
+            if exc.status in (429,) or exc.status >= 500 or exc.status == 0:
+                wait = exc.retry_after if exc.status == 429 and exc.retry_after else 2.0
+                self._review_wait(min(30.0, max(1.0, wait)))
+                return self._poll_game_status(game_id)
+            self.log.warning("reread of %s failed (%s)", game_id, exc.status)
+            return None
+        return reply if isinstance(reply, dict) else None
+
+    def _settle_review(self, env, map_id, game_id):
+        """Do not start the next game until the receipt is accepted or rejected."""
+        fast = bool((self.cfg.get("distributed") or {}).get("fast_retry"))
+        reread_posted = False
+        while not self.stop.is_set() and not self._closed:
+            row = None
+            try:
+                row = self.journal.get(map_id, game_id)
+            except Exception:
+                row = None
+            if row is None:
+                return
+            if row.get("status") in ("conflict", "invalid"):
+                return
+            if row.get("status") != "stored":
+                self._upload_game(map_id, game_id, forced=True)
+                if not self._review_wait(0.2 if fast else 1.0):
+                    return
+                continue
+            state = self._review_state_of(row)
+            if state in ("", "pending"):
+                reply = self._poll_game_status(game_id)
+                if isinstance(reply, dict) and reply.get("stored") is True:
+                    try:
+                        with open(row["path"], "rb") as fh:
+                            blob = fh.read()
+                    except OSError:
+                        blob = b""
+                    self._remember_receipt(row, reply, blob)
+                    continue
+                if not self._review_wait(0.2 if fast else (1.0 + (time.time() % 0.4))):
+                    return
+                continue
+            if state == "accepted":
+                self.hud["task"] = "between games"
+                self.publish_status()
+                return
+            if state == "rejected":
+                row["status"] = "stored"
+                row["review_state"] = "rejected"
+                try:
+                    self.journal.upsert(row)
+                except DiskGuard:
+                    pass
+                held = os.path.join(cache_dir(self.runs, map_id, "held"), game_id + ".zip")
+                if row.get("path") and os.path.isfile(row["path"]) and not os.path.isfile(held):
+                    try:
+                        with open(row["path"], "rb") as fh:
+                            write_zip(held, fh.read())
+                    except (OSError, DiskGuard):
+                        pass
+                self.log.info("Server rejected game %s. It will not train. The next game starts after this one is left behind.", game_id)
+                self.hud["task"] = "between games"
+                self.publish_status()
+                return
+            if state == "additional_review":
+                self.hud["task"] = "rereading towers for additional review"
+                self.publish_status()
+                if reread_posted:
+                    reply = self._poll_game_status(game_id)
+                    if isinstance(reply, dict):
+                        row["review_state"] = str(reply.get("review_state") or row.get("review_state") or "")
+                        self.review = reply
+                        try:
+                            self.journal.upsert(row)
+                        except DiskGuard:
+                            pass
+                    if not self._review_wait(0.2 if fast else 1.0):
+                        return
+                    continue
+                towers = row.get("review_towers") or (self.review or {}).get("review_towers") or []
+                readings = self._reread_listed_towers(env, towers)
+                reply = self._post_reread(game_id, readings)
+                reread_posted = True
+                if isinstance(reply, dict):
+                    try:
+                        with open(row["path"], "rb") as fh:
+                            blob = fh.read()
+                    except OSError:
+                        blob = b""
+                    if reply.get("stored") is True:
+                        self._remember_receipt(row, reply, blob)
+                    else:
+                        row["review_state"] = str(reply.get("review_state") or row.get("review_state") or "")
+                        self.review = reply
+                        try:
+                            self.journal.upsert(row)
+                        except DiskGuard:
+                            pass
+                continue
+            # held, or any other wait: poll until an operator or the server moves it.
+            self.hud["task"] = "waiting for the server to finish reviewing this game"
+            self.publish_status()
+            reply = self._poll_game_status(game_id)
+            if isinstance(reply, dict):
+                row["review_state"] = str(reply.get("review_state") or row.get("review_state") or "")
+                if reply.get("review_towers") is not None:
+                    row["review_towers"] = reply.get("review_towers")
+                self.review = reply
+                try:
+                    self.journal.upsert(row)
+                except DiskGuard:
+                    pass
+            if not self._review_wait(0.2 if fast else (1.0 + (time.time() % 0.4))):
+                return
+
+    def _settle_open_reviews(self, env=None):
+        row = self._unsettled_review()
+        if not row:
+            return
+        self._settle_review(env if env is not None else self.env, row.get("map_id") or self.map_id, row.get("game_id") or "")
+
     # ---------------------------------------------------------------- controls
     def pump(self, env=None, agent=None):
         """Acknowledge queued server commands immediately, including during a placement."""
@@ -2043,6 +2274,7 @@ class DistSession:
         if self.sync_requested and not self.in_game:
             self._consume_sync()
         if not self.in_game:
+            self._settle_open_reviews(env)
             self._retry_sweep_submit()
             self._retry_calibration_submit()
             if (self.calibration_job or {}).get("id"):
@@ -2254,6 +2486,8 @@ class DistSession:
             self.enforce_hold(env)
             self.log.info("Kill latch cleared. Automation stays paused until Resume.")
             return self._finish_ack(cmd, "applied", "latch cleared; still paused")
+        if action == "screenshot":
+            return self._handle_screenshot(cmd, env)
         if action == "sync":
             if self.in_game:
                 self.sync_requested = True
@@ -2272,6 +2506,63 @@ class DistSession:
             self._save_explore(percent)
             return self._finish_ack(cmd, "applied", "exploration %.1f%% at the next decision" % percent)
         return self._finish_ack(cmd, "rejected", "not handled")
+
+    def _handle_screenshot(self, cmd, env=None):
+        """Capture the current screen and upload it. Play continues either way."""
+        self._finish_ack(cmd, "received", "capturing")
+        try:
+            blob, ctype = self._capture_screenshot(env)
+        except Exception as exc:
+            return self._finish_ack(cmd, "failed", "capture failed: %s" % type(exc).__name__)
+        if not blob:
+            return self._finish_ack(cmd, "failed", "capture failed")
+        headers = {
+            "Content-Type": ctype,
+            "X-Command-ID": str(cmd.get("id") or ""),
+        }
+        try:
+            self.http.call("POST", API + "/trainers/screenshot", raw=blob, headers=headers, timeout=30.0)
+        except ApiError as exc:
+            return self._finish_ack(cmd, "failed", "upload failed: HTTP %s" % exc.status)
+        except Exception as exc:
+            return self._finish_ack(cmd, "failed", "upload failed: %s" % type(exc).__name__)
+        return self._finish_ack(cmd, "applied", "screenshot uploaded")
+
+    def _capture_screenshot(self, env=None):
+        import cv2
+        frame = None
+        game = getattr(env, "game", None) if env is not None else None
+        grab = getattr(game, "frame", None)
+        if callable(grab):
+            try:
+                frame = grab()
+            except Exception:
+                frame = None
+        if frame is None:
+            from btd6ai.game_io import Screen
+            screen = Screen()
+            try:
+                frame = screen.grab()
+            finally:
+                try:
+                    screen.close()
+                except Exception:
+                    pass
+        if frame is None or getattr(frame, "size", 0) == 0:
+            raise RuntimeError("no screen")
+        h, w = frame.shape[:2]
+        if w < 32 or h < 32 or w > 7680 or h > 7680:
+            raise RuntimeError("screenshot size")
+        ok, encoded = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
+        if not ok:
+            raise RuntimeError("jpeg encode failed")
+        blob = encoded.tobytes()
+        if len(blob) > 8 * 1024 * 1024:
+            ok, encoded = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 50])
+            blob = encoded.tobytes() if ok else blob
+        if len(blob) > 8 * 1024 * 1024:
+            raise RuntimeError("screenshot too large")
+        return blob, "image/jpeg"
 
     def _clear_pause_file(self):
         from btd6ai import livefeed
